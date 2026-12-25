@@ -93,6 +93,7 @@ def bot(monkeypatch):
     patch_everywhere(monkeypatch, "bg", lambda fn, *a: fn(*a))
     auth.SESS.clear()
     auth._pending.clear()
+    auth.STATE["pin"].clear()
     auth._denied.clear()
     return fake
 

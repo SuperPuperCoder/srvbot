@@ -6,6 +6,7 @@ import secrets
 import time
 
 from .config import ADMINS, PIN_HASH, SESSION_TTL
+from .state import STATE, save_state
 from .text import esc
 from .tg import BACK, bot, kb, notify, safe, show
 
@@ -18,7 +19,7 @@ _pending = {}
 
 def sess(uid):
     return SESS.setdefault(uid, {"until": 0, "term": False, "cwd": "/root", "await_pin": None,
-                                 "busy": False, "fails": 0, "block": 0, "await": None,
+                                 "busy": False, "await": None,
                                  "ai": False, "ai_busy": False, "ai_hist": []})
 
 
@@ -50,6 +51,29 @@ def allowed(user, chat):
     return False
 
 
+PIN_TRIES, PIN_BLOCK = 3, 15 * 60
+
+
+def pin_blocked(uid):
+    """Сколько секунд ещё нельзя вводить PIN. Хранится на диске: перезапуск бота блокировку не снимает."""
+    left = STATE["pin"].get(str(uid), [0, 0])[1] - time.time()
+    return min(left, PIN_BLOCK) if left > 0 else 0   # часы могли перевести назад
+
+
+def pin_failed(uid):
+    """Считает неверный PIN → сколько попыток осталось (0 — вход заблокирован)."""
+    fails = STATE["pin"].get(str(uid), [0, 0])[0] + 1
+    STATE["pin"][str(uid)] = [0, time.time() + PIN_BLOCK] if fails >= PIN_TRIES else [fails, 0]
+    save_state()
+    return max(0, PIN_TRIES - fails)
+
+
+def pin_accepted(uid):
+    sess(uid)["until"] = time.time() + SESSION_TTL
+    if STATE["pin"].pop(str(uid), None):
+        save_state()
+
+
 def pin_ok(pin):
     try:
         algo, salt, h = PIN_HASH.split(":")
@@ -69,8 +93,8 @@ def require_unlock(msg, uid, then):
              kb([[BACK]]))
         return False
     s = sess(uid)
-    if s["block"] > time.time():
-        show(msg, f"⛔ Слишком много неверных PIN. Попробуй через {int((s['block'] - time.time()) // 60) + 1} мин.",
+    if wait := pin_blocked(uid):
+        show(msg, f"⛔ Слишком много неверных PIN. Попробуй через {int(wait // 60) + 1} мин.",
              kb([[BACK]]))
         return False
     s["await_pin"] = then

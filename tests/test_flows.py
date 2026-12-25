@@ -1,8 +1,10 @@
 """Сценарии целиком: нажатия и сообщения проходят тот же путь, что и в жизни."""
+import time
+
 import pytest
 
 from conftest import ADMIN, PIN, User
-from srvbot import auth, config, router
+from srvbot import auth, config, router, state
 from srvbot.routes import deploy, terminal
 from srvbot.tg import rk
 
@@ -50,7 +52,7 @@ def test_dangerous_routes_require_pin():
     assert {k for k, i in router.INPUTS.items() if not i.pin} == {"tool"}
 
 
-def test_pin_opens_original_screen_and_blocks_after_three_errors(user, calls):
+def test_pin_opens_original_screen_and_blocks_after_three_errors(user, calls, monkeypatch):
     calls.reply["ls"] = (0, "f\t10\t2026-01-01 10:00\t644\troot\ta.txt")
     assert "Нужен PIN" in user.press("files")
     assert "/root" in user.say(PIN) and any("a.txt" in b for b in user.bot.buttons)
@@ -60,6 +62,15 @@ def test_pin_opens_original_screen_and_blocks_after_three_errors(user, calls):
         user.say("000000")
     assert "Трижды" in user.bot.last
     assert "Слишком много" in user.press("term")
+    # перезапуск бота: сессии пропали, блокировка прочитана с диска
+    auth.SESS.clear()
+    monkeypatch.setattr(auth, "STATE", state._load_state())
+    assert "Слишком много" in user.press("term") and auth.pin_blocked(ADMIN) > 800
+    now = time.time()
+    monkeypatch.setattr(auth.time, "time", lambda: now + 901)
+    assert "Нужен PIN" in user.press("term")
+    user.say(PIN)
+    assert auth.STATE["pin"] == {}
 
 
 def test_confirmation_works_once(user, calls):
@@ -140,6 +151,28 @@ def test_docker_cleanup_needs_pin(user, calls):
     calls.reply["cleaninfo"] = (0, "apt|1\ndocker|Images: 1GB")
     user.press("maint")
     assert "PIN" in user.click("Мусор Docker") and ("clean", "docker") not in calls
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf /", "rm -rf /var/lib", "rm -rf /etc/nginx", "rm -r -f x", "rm x -fr", "rm --recursive x", "/bin/rm -R x", "cd / && rm -rf *",
+    "find / -delete", "find /var -name x -exec rm {} +", "find . | xargs -0 rm", "mv /etc /tmp/x", "echo x > /etc/passwd", "chmod -R 777 /srv",
+    "sudo reboot", "ufw --force reset", "systemctl stop --now ssh.service", "docker volume rm db", "dd if=/dev/zero of=/dev/sda"])
+def test_dangerous_commands_are_asked(cmd):
+    assert terminal.DANGER.search(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm x.txt", "rm -f /tmp/x.log", "docker run --rm -v /a:/a img", "find / -name rm", "ls -lR /etc", "grep -r rm /etc", "cat /etc/passwd",
+    "cp -r /etc/nginx /root/", "systemctl restart nginx", "last reboot", "rm x; ls -r", "echo 1 > /tmp/x", "chmod 644 /etc/hosts"])
+def test_usual_commands_are_not_asked(cmd):
+    assert not terminal.DANGER.search(cmd)
+
+
+def test_danger_check_is_fast():
+    t = time.monotonic()
+    for s in ("rm ", "rm -", "find ", "mv /", "chmod -", "dd ", " -", "xargs "):
+        terminal.DANGER.search(s * (8000 // len(s)))
+    assert time.monotonic() - t < 10
 
 
 def test_terminal(user, calls, monkeypatch):

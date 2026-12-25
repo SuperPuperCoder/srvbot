@@ -34,6 +34,10 @@ def host(tmp_path):
     return make
 
 
+def copies(host, name="app.conf"):
+    return sorted(host.dir.glob(f".{name}.mcp-bak-*"))
+
+
 def call(conf, tool, **args):
     r = mcp.Server(conf).call(tool, args)
     return r["content"][0]["text"], r["isError"]
@@ -94,8 +98,44 @@ def test_symlink_does_not_lead_outside(host):
 def test_write_keeps_previous_version(host):
     path = host.dir / "app.conf"
     text, bad = call(host("full"), "write_file", path=str(path), content="port = 81\n")
-    assert not bad and path.read_text() == "port = 81\n" and "port = 80" in (host.dir / "app.conf.mcp-bak").read_text()
+    assert not bad and path.read_text() == "port = 81\n" and "port = 80" in copies(host)[0].read_text()
     assert call(host("full"), "write_file", path=str(host.root / "new.txt"), content="x")[1]
+
+
+def test_several_previous_versions_are_kept(host):
+    path = host.dir / "app.conf"
+    for n in range(8):
+        assert not call(host("full"), "write_file", path=str(path), content=f"port = {n}\n")[1]
+    assert [c.read_text() for c in copies(host)] == [f"port = {n}\n" for n in range(2, 7)]
+    assert not list(host.dir.glob("*.tmp")) and not list(host.dir.glob(".mcp-*"))
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_failed_write_keeps_old_file(host, monkeypatch, in_place):
+    path = host.dir / "app.conf"
+    before, sync, calls = path.read_bytes(), os.fsync, []
+
+    def broken(fd):   # первая запись — копия, вторая — сам файл: на ней кончается диск
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        sync(fd)
+    monkeypatch.setattr(mcp.os, "fsync", broken)
+    if in_place:
+        monkeypatch.setattr(mcp.Host, "_swap", lambda *a: False)
+    text, bad = call(host("full"), "write_file", path=str(path), content="x" * 5000)
+    assert bad and "No space" in text and path.read_bytes() == before and not list(host.dir.glob(".mcp-*"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="нужен Linux")
+def test_write_keeps_mode_and_hard_links(host):
+    path = host.dir / "app.conf"
+    path.chmod(0o604)
+    call(host("full"), "write_file", path=str(path), content="1")
+    assert path.stat().st_mode & 0o777 == 0o604
+    os.link(path, host.dir / "same")
+    call(host("full"), "write_file", path=str(path), content="2")
+    assert (host.dir / "same").read_text() == "2"
 
 
 def test_hidden_password_is_never_overwritten(host):
@@ -111,7 +151,7 @@ def test_hidden_password_is_never_overwritten(host):
     assert call(host("full"), "run_command", command="echo 'password = [скрыто]' > app.conf")[1]
     text, bad = call(host("full"), "edit_file", path=str(path), old="port = 80", new="port = 81")
     assert not bad and path.read_bytes() == before.replace(b"80", b"81") and "hunter22" not in text
-    assert (host.dir / "app.conf.mcp-bak").read_bytes() == before
+    assert copies(host)[0].read_bytes() == before
 
 
 @pytest.mark.parametrize("line", [

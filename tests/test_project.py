@@ -104,11 +104,11 @@ HARNESS = r'''
 set -euo pipefail
 cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCTL=$1/sbin/srvctl#" \
   -e "s#^readonly AUTOUPD=.*#AUTOUPD=$1/sbin/vps-autoupdate.sh#" -e "s#^readonly UNIT_DIR=.*#UNIT_DIR=$1/units#" \
-  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e '/^main "\$@"/d' inst.sh > lib.sh
+  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e "s#^readonly CONF_DIR=.*#CONF_DIR=$1/etc#" -e '/^main "\$@"/d' inst.sh > lib.sh
 mkdir -p app sbin units
 . ./lib.sh
 chown() { :; }; systemctl() { :; }; wait_active() { return 0; }
-install() { shift 3; mkdir -p "$@"; }   # install -d -m 700 …: в Windows права не меняются
+install() { shift 3; [[ $1 == /var/lib/* ]] || mkdir -p "$@"; }   # install -d -m 700 …: в Windows права не меняются
 python3() { "$PY" "$@"; }
 yes() { "$@" || { echo "ОЖИДАЛОСЬ ДА: $*"; exit 1; }; }
 no() { if "$@"; then echo "ОЖИДАЛОСЬ НЕТ: $*"; exit 1; fi; }
@@ -148,6 +148,19 @@ rm units/demo-bot.service; own nobody-here; no [ -e units/demo-bot.service ]
 # кого предложит мастер
 useradd() { :; }; runuser() { return 0; }
 stat() { echo "$OWNER"; }
+# вопросы первой установки: отказ оставляет сервер нетронутым, ответ не переспрашивается
+CHANGED=(); NEW_TIMER=0; mkdir -p etc; : > etc/config.env
+yes server_setup
+ask_system <<< $'n\nn' >/dev/null
+no server_setup; yes grep -qx ALLOW_ADMIN=0 etc/policy; yes grep -qx PREFER_IPV4=0 etc/config.env
+ask_system < /dev/null; yes grep -qx ALLOW_ADMIN=0 etc/policy
+dpkg() { return 0; }; step_packages; step_ssh; no is_changed /etc/apt/apt.conf.d/20auto-upgrades
+rm etc/policy; : > etc/config.env; ask_system <<< $'\n' >/dev/null || true
+# таймер включается один раз: выключенный в боте не включается обновлением
+systemctl() { echo "$*" >> sys.log; }
+rm() { [[ "$*" == *" /etc/"* ]] || command rm "$@"; }   # настоящую систему тест не трогает
+: > etc/config.env; BOT_UNITS=(); step_autoupdate; yes [ "$NEW_TIMER" = 1 ]; step_start >/dev/null; yes grep -q 'enable.*autoupdate' sys.log
+: > sys.log; NEW_TIMER=0; step_autoupdate; step_start >/dev/null; no grep -q 'enable.*autoupdate' sys.log
 who() { OWNER=$1; ask_bot_user "$2" demo <<< "${3:-}" >/dev/null; echo "${BOT_USER:-root}"; }
 yes [ "$(who root /opt/demo)" = bot-demo ]; yes [ "$(who alice /opt/demo)" = alice ]
 yes [ "$(who root /root/demo)" = root ]; yes [ "$(who root /opt)" = root ]; yes [ "$(who root /opt/demo root)" = root ]

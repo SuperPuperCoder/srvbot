@@ -74,6 +74,7 @@ ask_yes() { local a; read -rp "$1 [Y/n] " a; [[ ${a:-y} =~ ^[YyДд]$ ]]; }
 
 # ---------------------------------------------------------------- общие помощники
 CHANGED=()     # файлы, которые реально изменились за этот запуск
+NEW_TIMER=0    # 1 — таймер автообновления создан в этот запуск
 WORK=""        # временная папка с распакованным bot.zip
 
 cleanup() { [ -n "$WORK" ] && rm -rf "$WORK"; return 0; }
@@ -223,15 +224,46 @@ EOF
 }
 
 # ================================================================ шаги
+# Менять ли сам сервер (SSH, обновления, IPv4). До 4.3.2 не спрашивали, поэтому нет ответа — значит да
+server_setup() { [ "$(get_conf SETUP_SERVER 1)" = 1 ]; }
+
+# Вопросы первой установки. Прошлые ответы (config.env и policy остаются после uninstall) не переспрашиваем
+ask_system() {
+  if ! grep -q '^SETUP_SERVER=' "$CONF"; then
+    step "Настройка сервера"
+    echo "Могу заодно настроить сам сервер:"
+    echo "  • ежедневные патчи безопасности и обновление по расписанию (вс 04:30)"
+    echo "  • SSH: MaxAuthTries 3 и X11Forwarding no"
+    echo "  • IPv4 важнее IPv6, чтобы Telegram не подвисал"
+    if ask_yes "Сделать?"; then set_conf SETUP_SERVER 1
+    else set_conf SETUP_SERVER 0; set_conf PREFER_IPV4 0; ok "сервер не трогаю, ставлю только бота"; fi
+  fi
+  [ ! -f "$POLICY" ] || return 0
+  step "Права бота"
+  echo "Терминал, файлы, фаервол, Docker, деплой и любые службы дают через бота полный root (после PIN)."
+  echo "Без них останутся статус, логи, уведомления и управление выбранными службами."
+  if ask_yes "Разрешить?"; then write_policy 1; else write_policy 0; fi
+}
+
+write_policy() {   # $1 — 1 или 0
+  put_file "$POLICY" 644 <<EOF
+# ALLOW_ADMIN=1 — из бота (после PIN) доступны терминал, файлы, фаервол, Docker, деплой, kill
+#                 и управление любыми службами.
+# ALLOW_ADMIN=0 — всё это запрещено на уровне srvctl: даже взломанный бот не получит root.
+ALLOW_ADMIN=$1
+EOF
+}
+
 step_packages() {
   local need=()
   dpkg -s python3-venv >/dev/null 2>&1 || need+=(python3-venv)
-  dpkg -s unattended-upgrades >/dev/null 2>&1 || need+=(unattended-upgrades)
+  if server_setup; then dpkg -s unattended-upgrades >/dev/null 2>&1 || need+=(unattended-upgrades); fi
   if [ ${#need[@]} -gt 0 ]; then
     step "Пакеты: ${need[*]}"
     apt-get update -qq
     apt-get install -y -qq "${need[@]}" >/dev/null
   fi
+  server_setup || return 0
   put_file /etc/apt/apt.conf.d/20auto-upgrades 644 <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -426,12 +458,6 @@ step_config() {   # $1 = new — спросить токен/админа зан
   if ! grep -q '^MANAGED_UNITS=' "$CONF"; then   # спрашиваем один раз, дальше — bash inst.sh services
     if [ -t 0 ]; then step "Службы"; ask_services; else set_conf MANAGED_UNITS ""; fi
   fi
-  [ -f "$POLICY" ] || put_file "$POLICY" 644 <<'EOF'
-# ALLOW_ADMIN=1 — из бота (после PIN) доступны терминал, файлы, фаервол, Docker, деплой, kill
-#                 и управление любыми службами.
-# ALLOW_ADMIN=0 — всё это запрещено на уровне srvctl: даже взломанный бот не получит root.
-ALLOW_ADMIN=1
-EOF
 }
 
 # Бэкап текущей версии srvbot (код, srvctl, vps-autoupdate.sh)
@@ -572,6 +598,8 @@ TimeoutStartSec=1h
 Nice=10
 IOSchedulingClass=idle
 EOF
+  # включаем только при первой установке: выключенное в боте обновление не должно включиться само
+  [ -f "$UNIT_DIR/vps-autoupdate.timer" ] || NEW_TIMER=1
   # время меняется из бота через drop-in override.conf, этот файл — значение по умолчанию
   put_file "$UNIT_DIR/vps-autoupdate.timer" 644 <<'EOF'
 [Unit]
@@ -707,7 +735,7 @@ gai_remove_rule() {
 
 step_ssh() {
   local f=/etc/ssh/sshd_config.d/00-srvkit-hardening.conf
-  [ -d /etc/ssh/sshd_config.d ] || return 0
+  server_setup && [ -d /etc/ssh/sshd_config.d ] || return 0
   put_file "$f" 644 <<'EOF'
 X11Forwarding no
 MaxAuthTries 3
@@ -726,7 +754,7 @@ step_start() {
   local u restart_bots=() any_unit=0 f
   for f in "${CHANGED[@]}"; do [[ $f == "$UNIT_DIR"/* ]] && any_unit=1; done
   [ "$any_unit" = 1 ] && systemctl daemon-reload
-  systemctl is-enabled -q vps-autoupdate.timer 2>/dev/null || systemctl enable -q --now vps-autoupdate.timer
+  if [ "$NEW_TIMER" = 1 ] && server_setup; then systemctl enable -q --now vps-autoupdate.timer; fi
 
   for u in "${BOT_UNITS[@]}"; do
     systemctl is-enabled -q "$u" 2>/dev/null || systemctl enable -q "$u"
@@ -752,10 +780,12 @@ step_start() {
 mode_install() {
   [ -t 0 ] || die "установка спрашивает токен — запусти в обычном терминале"
   step "Установка srvbot"
+  NEW_TIMER=1
   step_unpack
-  step_packages
   init_registry
   step_config
+  ask_system
+  step_packages
   backup_current
   step_srvbot
   step_autoupdate

@@ -14,6 +14,7 @@ import fnmatch
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -26,6 +27,7 @@ CONF, POLICY = "/etc/srvbot/mcp.env", "/etc/srvbot/policy"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_OUT = 20_000
 MAX_FILE = 2_000_000
+KEEP_COPIES = 5       # прошлых версий каждого файла
 MAX_RAW = 1_000_000   # сколько вывода программы держим в памяти
 CMD_TIMEOUT = 60
 FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc/srvbot")
@@ -269,17 +271,83 @@ class Host:
         return data
 
     def _replace(self, real, before, data):
-        if before is not None:
-            self._write(real + ".mcp-bak", before, stat.S_IMODE(os.stat(real).st_mode))
-        self._write(real, data, 0o640)
-        return f"записано байт: {len(data)}" + (f", прежняя версия: {real}.mcp-bak" if before is not None else "")
+        copy = self._backup(real, before) if before is not None else ""
+        if not self._swap(real, data, before is None):
+            self._overwrite(real, data, before)
+        return f"записано байт: {len(data)}" + (f", прежняя версия: {copy}" if copy else "")
 
     @staticmethod
-    def _write(real, data, mode):
-        """O_NOFOLLOW: по ссылке, подложенной на это имя, не пишем."""
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(real, flags, mode), "wb") as f:
+    def _create(path, data, mode):
+        """Новый файл, сразу на диск. O_EXCL не даст писать по подложенной ссылке."""
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode), "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _backup(self, real, data):
+        """Прошлая версия рядом. Имя с точкой: «include sites-enabled/*» в nginx такой файл не подхватит."""
+        folder, name = os.path.split(real)
+        prefix = ("" if name.startswith(".") else ".") + name + ".mcp-bak-"
+        for _ in range(100):
+            now = time.time_ns() // 1000   # с микросекундами: имена копий всегда идут по порядку
+            copy = os.path.join(folder, prefix + time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**6)) + f"-{now % 10**6:06}")
+            try:
+                self._create(copy, data, stat.S_IMODE(os.stat(real).st_mode) & 0o640)
+                break
+            except FileExistsError:
+                time.sleep(0.01)
+        else:
+            raise ToolError("слишком много правок подряд, подожди секунду")
+        rx = re.compile(re.escape(prefix) + r"\d{8}-\d{6}-\d{6}")
+        for old in sorted(n for n in os.listdir(folder) if rx.fullmatch(n))[:-KEEP_COPIES]:
+            os.unlink(os.path.join(folder, old))
+        return copy
+
+    def _swap(self, real, data, new):
+        """Пишет рядом и подменяет разом: сбой не оставит обрезанный файл. False — подмена сменила бы владельца или права."""
+        folder, st = os.path.dirname(real), None if new else os.stat(real)
+        if st and hasattr(os, "geteuid") and (st.st_uid != os.geteuid() or st.st_nlink > 1 or not os.access(folder, os.W_OK)):
+            return False
+        tmp = os.path.join(folder, f".mcp-{secrets.token_hex(8)}.tmp")
+        try:
+            self._create(tmp, data, 0o600 if st else 0o640)
+            if st:
+                try:
+                    self._copy_access(real, tmp, st)
+                except OSError:
+                    return False
+            os.replace(tmp, real)
+            return True
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+    @staticmethod
+    def _copy_access(real, tmp, st):
+        if hasattr(os, "chown") and os.stat(tmp).st_gid != st.st_gid:
+            os.chown(tmp, -1, st.st_gid)
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        acl = "system.posix_acl_access"
+        if hasattr(os, "listxattr") and acl in os.listxattr(real):
+            os.setxattr(tmp, acl, os.getxattr(real, acl))
+
+    @staticmethod
+    def _overwrite(real, data, before):
+        """Чужой файл меняем на месте, чтобы владелец не сменился. Не вышло — возвращаем прежнее содержимое."""
+        fd = os.open(real, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "wb", buffering=0) as f:
+            def put(content):
+                f.seek(0)
+                view = memoryview(content)
+                while view:
+                    view = view[f.write(view):]
+                f.truncate()
+                os.fsync(f.fileno())
+            try:
+                put(data)
+            except OSError:
+                put(before)
+                raise
 
     def run_command(self, command):
         no_marks(command)

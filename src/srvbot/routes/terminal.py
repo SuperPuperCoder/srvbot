@@ -16,12 +16,17 @@ from .menu import main_kb
 
 log = logging.getLogger("srvbot")
 
+# Страховка от опечаток, а не защита: переспрашиваем, но обойти её можно. От чужого защищают PIN и ALLOW_ADMIN=0
 DANGER = re.compile(
-    r"\brm\s+(-\S*\s+)*-\S*[rf]\S*\s+(/|/\*|~|/root|/etc|/usr|/var|/boot|/home)(\s|$)|\bmkfs|\bdd\b.*\bof=/dev/"
+    r"(?<![\w-])rm\s(?=[^;&|\n]*(?<=\s)(-[a-z]*r|--recursive\b))"          # любое рекурсивное удаление
+    r"|\bfind\b[^;&|\n]*\s-(delete\b|(exec|ok)(dir)?\s+(\S*/)?(rm|shred|unlink)\b)|\bxargs\b[^;&|\n]*\b(rm|shred)\b"
+    r"|\bmkfs|\bdd\b[^\n]*\bof=/dev/|\bwipefs|\bfdisk|\bparted|\bshred\b|>\s*/dev/([sv]d|nvme)"
+    r"|>\s*/(etc|boot)/|\b(mv|truncate)\s[^;&|\n]*(?<=\s)/(etc|usr|var|boot|bin|sbin|lib|lib64|root|home|opt)(/|\s|$)"
     r"|:\(\)\s*\{|(?:^|[;&|(]\s*|\bsudo\s+)(shutdown|poweroff|halt|reboot|userdel|passwd|init\s+[06])(?![\w.-])"
-    r"|>\s*/dev/[sv]d"
-    r"|\bufw\s+(disable|reset)|\biptables\s+-F|\bsystemctl\s+(stop|disable|mask)\s+(ssh|sshd|srvbot)\b"
-    r"|\bch(mod|own)\s+-R\s+\S+\s+/(\s|$)|\bwipefs|\bfdisk|\bparted", re.I)
+    r"|\bufw\s+(--force\s+)?(disable|reset)|\bip6?tables\s+-F|\bnft\s+flush"
+    r"|\bsystemctl\s+(stop|disable|mask)\s[^;&|\n]*\b(ssh|sshd|srvbot)\b"
+    r"|\bch(mod|own)\s[^;&|\n]*(?<=\s)(-[a-z]*r|--recursive\b)"
+    r"|\bdocker\s+(system|volume|image|container)\s+prune|\bdocker\s+volume\s+rm|\bdrop\s+(database|table)\b", re.I)
 INTERACTIVE = {"nano", "vim", "vi", "htop", "less", "more", "watch", "man", "mc", "ssh", "top", "screen", "tmux", "su"}
 
 

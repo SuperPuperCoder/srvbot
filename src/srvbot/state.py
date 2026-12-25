@@ -30,6 +30,8 @@ def clean_state(raw):
     traffic = st.get("traffic") if isinstance(st.get("traffic"), dict) else {}
     st["traffic"] = {k: v for k, v in traffic.items()
                      if isinstance(v, list) and len(v) == 2 and all(_num(x) for x in v)}
+    pins = st.get("pin") if isinstance(st.get("pin"), dict) else {}   # {id: [неверных PIN подряд, вход закрыт до]}
+    st["pin"] = {k: v for k, v in pins.items() if isinstance(v, list) and len(v) == 2 and all(_num(x) for x in v)}
     if not isinstance(st.get("alerts"), dict):
         st["alerts"] = {}
     for k, good in (("upd_mtime", _num), ("report_day", lambda v: isinstance(v, str))):

@@ -1,10 +1,8 @@
 """Обычные сообщения: PIN, ответы на вопросы бота, команды терминала, вопросы ИИ, документы."""
 import logging
 import os
-import time
 
-from ..auth import pin_ok, require_unlock, sess, unlocked
-from ..config import SESSION_TTL
+from ..auth import pin_accepted, pin_blocked, pin_failed, pin_ok, require_unlock, sess, unlocked
 from ..router import dispatch, feed_text, guarded
 from ..tg import bot, kb, notify, safe, send
 from ..validators import BadInput, path_ok
@@ -23,22 +21,21 @@ def handle_pin(m):
     then = s["await_pin"]
     s["await_pin"] = None
     safe(bot.delete_message, m.chat.id, m.message_id)
-    if s["block"] > time.time():
+    if pin_blocked(uid):
         send(m.chat.id, "⛔ Вход временно заблокирован.")
         return
     if pin_ok((m.text or "").strip()):
-        s["fails"], s["until"] = 0, time.time() + SESSION_TTL
+        pin_accepted(uid)
         log.info("PIN принят uid=%s", uid)
         m2 = send(m.chat.id, "🔓 Доступ открыт на 15 минут. /lock — закрыть сразу.")
         dispatch(m2, uid, then)
         return
-    s["fails"] += 1
-    log.warning("неверный PIN uid=%s (%s)", uid, s["fails"])
-    if s["fails"] >= 3:
-        s["fails"], s["block"] = 0, time.time() + 900
+    left = pin_failed(uid)
+    log.warning("неверный PIN uid=%s, осталось попыток: %s", uid, left)
+    if not left:
         notify("⛔ <b>Трижды введён неверный PIN</b>. Вход в терминал заблокирован на 15 минут.")
     else:
-        send(m.chat.id, f"❌ Неверный PIN. Осталось попыток: {3 - s['fails']}",
+        send(m.chat.id, f"❌ Неверный PIN. Осталось попыток: {left}",
                          kb([[("🔁 Ещё раз", then or "menu"), ("❌ Отмена", "menu")]]))
 
 
