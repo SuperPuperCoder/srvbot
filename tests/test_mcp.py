@@ -116,14 +116,27 @@ def test_hidden_password_is_never_overwritten(host):
 
 @pytest.mark.parametrize("line", [
     "Authorization: Bearer hunter22.x", '{"password": "ab\\"hunter22"}', "password = ab;hunter22", "DB_PASS=hunter22", "pwd='a hunter22'",
-    "client-secret-v2: hunter22", "AWS_SECRET_ACCESS_KEY=hunter22", "MY_TOKEN=hunter22"])
+    "client-secret-v2: hunter22", "AWS_SECRET_ACCESS_KEY=hunter22", "MY_TOKEN=hunter22",
+    "mysql --password hunter22", "app --api-key hunter22 --x"])
 def test_secrets_are_hidden(line):
     assert "hunter22" not in mcp.hide_secrets(line) and "[скрыто]" in mcp.hide_secrets(line)
 
 
+def test_command_output_and_time_are_limited(host):
+    """Бесконечный вывод не съедает память, а процесс в фоне не подвешивает инструмент."""
+    h = mcp.Host(host("full"))
+    t = time.monotonic()
+    text = h._run([sys.executable, "-c", "while True: print('y' * 1000)"])
+    assert "остановлена" in text and len(text) < 2 * mcp.MAX_RAW
+    child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], start_new_session=True)"
+    with pytest.raises(mcp.ToolError, match="не завершилось"):
+        h._run([sys.executable, "-c", child], timeout=2)
+    assert time.monotonic() - t < 15
+
+
 def test_hiding_secrets_is_fast_on_huge_lines():
     t = time.monotonic()
-    for s in ("a", "a-", "a.", "token"):
+    for s in ("a", "a-", "a.", "token", "--", "--token "):
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
     assert time.monotonic() - t < 15
 

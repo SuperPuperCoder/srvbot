@@ -31,7 +31,7 @@ done
 in_list() { local x=$1 i; shift; for i in "$@"; do [ "$i" = "$x" ] && return 0; done; return 1; }
 chk() { echo "$1|$2"; }
 admin_allowed() { grep -qsx 'ALLOW_ADMIN=1' "$POLICY" || { echo "запрещено политикой ($POLICY)"; exit 3; }; }
-valid_unit() { [[ $1 =~ ^[A-Za-z0-9@:._-]{1,120}$ ]] || { echo "недопустимое имя службы"; exit 2; }; }
+valid_unit() { [[ $1 =~ ^[A-Za-z0-9@:._-]{1,120}$ && $1 != -* ]] || { echo "недопустимое имя службы"; exit 2; }; }
 # srvbot работает в песочнице (часть ФС только для чтения) — записывающие действия
 # выполняем в отдельной временной службе systemd, вне песочницы
 outside() { systemd-run --quiet --wait --pipe --collect "$@" < /dev/null; }
@@ -40,6 +40,14 @@ valid_path() { [[ ${1:-} == /* && ${#1} -le 1024 && $1 != *$'\n'* ]] || { echo "
 valid_src() { [[ $1 == any || $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ || $1 =~ ^[0-9a-fA-F:]{2,39}(/[0-9]{1,3})?$ ]] \
   || { echo "источник: any, IP или подсеть"; exit 2; }; }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || { echo "порт: число или диапазон 1000:2000"; exit 2; }; }
+ssh_ports() {   # на каких портах на самом деле слушает SSH
+  local p; p=$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -u); echo "${p:-22}"
+}
+hits_ssh() {   # $1 — порт или диапазон: попадает ли в него SSH
+  local p
+  for p in $(ssh_ports); do [ "$((10#${1%:*}))" -le "$p" ] && [ "$p" -le "$((10#${1#*:}))" ] && return 0; done
+  return 1
+}
 valid_cname() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "недопустимое имя контейнера"; exit 2; }; }
 
 # ---- реестр ботов: /etc/srvbot/bots.d/<id>.conf, строки KEY="значение".
@@ -352,7 +360,7 @@ case "$cmd" in
     in_list "$proto" tcp udp any || { echo "протокол: tcp|udp|any"; exit 2; }
     valid_port "$port"; valid_src "$src"
     [[ $port == *:* && $proto == any ]] && { echo "для диапазона портов укажи tcp или udp"; exit 2; }
-    [ "$act" = deny ] && [ "$src" = any ] && [ "$port" = 22 ] && { echo "запретить SSH для всех нельзя — потеряешь доступ"; exit 2; }
+    [ "$act" = deny ] && [[ $src == any || $src == */0 ]] && [ "$proto" != udp ] && hits_ssh "$port" && { echo "запретить SSH для всех нельзя — потеряешь доступ"; exit 2; }
     if [ "$cmd" = ufwadd ]; then outside /usr/local/sbin/srvctl _ufwadd "$act" "$proto" "$port" "$src"; exit $?; fi
     args=("$act"); [ "$proto" != any ] && args+=(proto "$proto")
     ufw "${args[@]}" from "$src" to any port "$port"
@@ -363,7 +371,7 @@ case "$cmd" in
     list=$(ufw status numbered)
     line=$(echo "$list" | grep -E "^\[ *$n\]")
     [ -n "$line" ] || { echo "нет правила $n"; exit 2; }
-    sshrx='\] +(22(/tcp)?|OpenSSH)( \(v6\))? +(ALLOW|LIMIT)'
+    sshrx="\\] +(($(ssh_ports | paste -sd '|' -))(/tcp)?|OpenSSH)( \\(v6\\))? +(ALLOW|LIMIT)"
     if grep -qE "$sshrx" <<< "$line"; then
       if grep -q '(v6)' <<< "$line"; then cnt=$(echo "$list" | grep -E "$sshrx" | grep -c '(v6)')
       else cnt=$(echo "$list" | grep -E "$sshrx" | grep -vc '(v6)'); fi
@@ -372,13 +380,15 @@ case "$cmd" in
     ufw --force delete "$n"
     ;;
   ufwban|_ufwban)
-    admin_allowed; ip=${1:-}; valid_src "$ip"; [ "$ip" = any ] && exit 2
+    admin_allowed; ip=${1:-}; valid_src "$ip"
+    [[ $ip == any || $ip == */0 ]] && { echo "это весь интернет — так ты заблокируешь и себя"; exit 2; }
     if [ "$cmd" = ufwban ]; then outside /usr/local/sbin/srvctl _ufwban "$ip"; exit $?; fi
     ufw prepend deny from "$ip" to any
     ;;
   ufwrestrict|_ufwrestrict)
     admin_allowed; port=${1:-}; ip=${2:-}
-    [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$port" != 22 ] || { echo "порт (кроме 22)"; exit 2; }
+    [[ $port =~ ^[0-9]{1,5}$ ]] || { echo "нужен один порт"; exit 2; }
+    hits_ssh "$port" && { echo "это порт SSH — с неверным IP потеряешь доступ, меняй его через терминал"; exit 2; }
     valid_src "$ip"; [ "$ip" = any ] && exit 2
     if [ "$cmd" = ufwrestrict ]; then outside /usr/local/sbin/srvctl _ufwrestrict "$port" "$ip"; exit $?; fi
     ufw allow proto tcp from "$ip" to any port "$port" || exit 1

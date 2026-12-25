@@ -2,6 +2,7 @@
 import html
 import re
 import time
+import unicodedata
 
 esc = html.escape
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -15,6 +16,12 @@ def pre(text, limit=3500):
 
 def cut(text, limit=4000):
     return text if len(text) <= limit else text[:limit] + "\n…"
+
+
+def visible(text):
+    """Невидимые символы → их коды: с ними команда на экране может отличаться от настоящей."""
+    return "".join(f"<U+{ord(c):04X}>" if c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") else c
+                   for c in text)
 
 
 def human(b, unit="Б"):

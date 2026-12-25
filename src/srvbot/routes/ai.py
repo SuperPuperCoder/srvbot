@@ -7,7 +7,7 @@ from ..auth import sess
 from ..config import AI_MODEL, AI_URL
 from ..router import command, route
 from ..services import ai, mcp
-from ..text import chunks, esc
+from ..text import chunks, esc, visible
 from ..tg import BACK, bg, bot, kb, safe, send, show
 from ..validators import BadInput
 
@@ -101,7 +101,7 @@ def ask_approval(cid, name, args):
     else:
         title, body = "записать файл", [args.get("path", ""), args.get("content", "")]
     try:
-        text = "\n".join(map(str, body)) or "(пусто)"
+        text = visible("\n".join(map(str, body))) or "(пусто)"
         # целиком: обрезанный хвост нельзя было бы проверить; &, < и кавычки в HTML длиннее, для них режем мельче
         parts = chunks(text, 3000 if len(esc(text)) < len(text) * 1.2 else 600)
         if len(parts) > 6 or any(len(esc(p)) > 3800 for p in parts):

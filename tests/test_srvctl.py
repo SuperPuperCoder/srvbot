@@ -38,6 +38,8 @@ systemctl() {
   esac
 }
 journalctl() { :; }
+sshd() { echo "port 2222"; }
+ufw() { if [ "$1" = status ]; then cat "$TOP/rules"; else echo "UFW $*"; fi; }
 python3() {
   local a=() x
   for x in "$@"; do
@@ -172,6 +174,22 @@ def test_put_writes_through_link(link):
     assert link("cat avail/site; [ -L enabled/site ] && echo ссылка; ls enabled; cat avail/site.bak-*") == "новое\nссылка\nsite\nold\n"
     link("ln -s /no/such/file enabled/dead")
     assert "несуществующий" in link('s put "$TOP/enabled/dead"', b"x")
+
+
+@pytest.mark.parametrize("args, ok", [
+    ("_ufwadd deny tcp 2222", False), ("_ufwadd deny any 2000:3000", False), ("_ufwadd deny tcp 02222", False),
+    ("_ufwadd deny tcp 2222 0.0.0.0/0", False), ("_ufwadd deny udp 2222", True), ("_ufwadd deny tcp 2222 1.2.3.4", True),
+    ("_ufwadd deny tcp 22", True), ("_ufwadd allow tcp 2222", True), ("_ufwrestrict 2222 1.2.3.4", False),
+    ("_ufwrestrict 9000 1.2.3.4", True), ("_ufwban 0.0.0.0/0", False), ("_ufwban ::/0", False), ("_ufwban 1.2.3.4", True),
+    ("_ufwdel 1", False), ("_ufwdel 2", True)])
+def test_firewall_cannot_lock_out_ssh(box, args, ok):
+    """SSH здесь на порту 2222, а не на 22."""
+    put(box.dir, {"rules": "[ 1] 2222/tcp    ALLOW IN    Anywhere\n[ 2] 9000/tcp    ALLOW IN    Anywhere\n"})
+    assert ("UFW " in (out := box("s " + args))) is ok, out
+
+
+def test_unit_name_cannot_be_an_option(box):
+    assert "недопустимое имя" in box("s svcany stop -Hroot@example.com")
 
 
 def test_exec_hides_command(box):

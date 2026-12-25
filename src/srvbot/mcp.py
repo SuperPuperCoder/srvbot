@@ -19,12 +19,14 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 CONF, POLICY = "/etc/srvbot/mcp.env", "/etc/srvbot/policy"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_OUT = 20_000
 MAX_FILE = 2_000_000
+MAX_RAW = 1_000_000   # сколько вывода программы держим в памяти
 CMD_TIMEOUT = 60
 FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc/srvbot")
 # Файлы с секретами закрыты всегда, даже если лежат в разрешённой папке
@@ -40,6 +42,7 @@ SECRET_TEXT = (
     (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|secret|token|api_?key|private_?key|access_?key|authorization)"""
                 r"""[\w-]{0,64}["']?[ \t]*[=:][ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
      r"\1[скрыто]"),
+    (re.compile(r"(?i)(--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
     (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]+:)[^\s@/]+@"), r"\1[скрыто]@"),
 )
 HIDDEN = re.compile(r"\[скрыт[^\]\n]*\]", re.I)   # метки, которые hide_secrets ставит вместо секретов
@@ -275,14 +278,41 @@ class Host:
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                              cwd=(self.conf["dirs"] or ["/"])[0], start_new_session=True)
-        try:
-            out, _ = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)   # вместе с дочерними процессами
-            p.communicate()
-            raise ToolError(f"не завершилось за {timeout} с, остановлено") from None
-        text = hide_secrets(out.decode("utf-8", "replace")).strip()
-        return (f"код возврата {p.returncode}\n" if p.returncode else "") + (text or "(пустой вывод)")
+        out, end = bytearray(), time.monotonic() + timeout
+
+        def read():
+            while len(out) < MAX_RAW and (chunk := p.stdout.read1(65536)):
+                out.extend(chunk)
+        # Читаем в потоке: процесс, ушедший в фон, может держать вывод открытым и после остановки остальных
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(timeout)
+        late, flood = reader.is_alive(), len(out) >= MAX_RAW
+        if not late and not flood:
+            try:
+                p.wait(max(0.1, end - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                late = True
+        if late or flood:
+            self._kill(p)
+        if late:
+            raise ToolError(f"не завершилось за {timeout} с, остановлено")
+        p.stdout.close()
+        text = hide_secrets(out.decode("utf-8", "replace")).strip() or "(пустой вывод)"
+        if flood:
+            return f"вывода больше {MAX_RAW // 1000} КБ, команда остановлена\n{text}"
+        return (f"код возврата {p.returncode}\n" if p.returncode else "") + text
+
+    @staticmethod
+    def _kill(p):
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)   # вместе с дочерними процессами
+            except ProcessLookupError:
+                pass
+        else:
+            p.kill()
+        p.wait()
 
 
 def _tool(name, about, props=None, required=(), ro=True):

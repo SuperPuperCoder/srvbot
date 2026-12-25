@@ -1,3 +1,3 @@
 """srvbot — управление VPS через Telegram."""
 
-VERSION = "4.3"
+VERSION = "4.3.1"

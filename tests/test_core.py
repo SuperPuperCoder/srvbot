@@ -62,6 +62,11 @@ def test_text_helpers():
     assert text.to_int("7") == 7 and text.to_int("[not set]") == 0 and text.to_int(None) == 0
 
 
+def test_invisible_characters_are_shown():
+    assert text.visible("ls\n\tпапка 📁") == "ls\n\tпапка 📁"
+    assert text.visible("rm \u202eabc\u200b\r") == "rm <U+202E>abc<U+200B><U+000D>"
+
+
 def test_broken_markup_is_sent_as_plain_text(monkeypatch):
     sent = []
 

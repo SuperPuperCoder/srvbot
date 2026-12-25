@@ -5,6 +5,7 @@ from datetime import datetime
 import psutil
 
 from ..auth import confirm_kb
+from ..mcp import hide_secrets
 from ..router import action, command, route
 from ..services.metrics import M
 from ..shell import srvctl
@@ -71,7 +72,7 @@ def proc_detail(pid):
             f"CPU: {cpu:.1f}% · RAM: {human(mem)} ({mp:.1f}%)\n"
             f"Потоков: {thr} · дочерних: {kids} · родитель: {ppid}\n"
             f"Запущен: {started}" + (f"\nСлужба: {esc(unit)}" if unit else "") +
-            f"\n\n<b>Команда</b>\n<code>{esc(cmd[:700])}</code>")
+            f"\n\n<b>Команда</b>\n<code>{esc(hide_secrets(cmd)[:700])}</code>")
 
 
 @route("ps", choice("cpu", "mem"))

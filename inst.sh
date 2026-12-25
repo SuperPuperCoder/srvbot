@@ -872,7 +872,7 @@ check_venv_user() {   # $1 папка бота, $2 venv
 mode_add() {
   installed || die "сначала установи srvbot: bash inst.sh"
   [ -t 0 ] || die "нужен интерактивный терминал"
-  local dir id title entry unit units="" entries="" lib="" secrets="" f venv BOT_USER=""
+  local dir id title entry unit units="" entries="" lib="" secrets="" f venv BOT_USER="" py=()
   step "Новый бот"
   read -rp "Папка бота (например /root/mybot): " dir
   dir=${dir%/}
@@ -899,8 +899,11 @@ mode_add() {
   if [[ " $entries" == *.py* ]]; then
     venv=$(find_venv "$dir" "${entries%% *}") || die "не нашёл venv в $dir — создай: python3 -m venv $dir/.venv"
     [ -z "$BOT_USER" ] || check_venv_user "$dir" "$venv"
-    "$venv/bin/python" -c 'import telebot' 2>/dev/null && lib="pyTelegramBotAPI:telebot"
-    "$venv/bin/python" -c 'import aiogram' 2>/dev/null && lib="aiogram:aiogram"
+    # папка уже принадлежит обычному пользователю — его код от root не запускаем
+    [ "$(stat -c %U "$dir")" = root ] || py=(runuser -u "$(stat -c %U "$dir")" --)
+    py+=("$venv/bin/python")
+    "${py[@]}" -c 'import telebot' 2>/dev/null && lib="pyTelegramBotAPI:telebot"
+    "${py[@]}" -c 'import aiogram' 2>/dev/null && lib="aiogram:aiogram"
   fi
   for f in .env config.json config.py; do [ -f "$dir/$f" ] && secrets="$secrets $f"; done
   while IFS= read -r f; do secrets="$secrets ${f#"$dir"/}"; done \
