@@ -1,0 +1,31 @@
+name: Release
+
+# git tag v4.0 && git push origin v4.0  →  релиз с готовыми bot.zip и inst.sh
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Тег совпадает с VERSION
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^VERSION = "\(.*\)"/\1/p' src/srvbot/__init__.py)"
+      - run: pip install -e ".[ai,dev]"
+      - run: python -m pytest
+      - name: Сборка
+        run: |
+          python scripts/build.py --out dist/bot.zip
+          cp inst.sh dist/
+          cd dist && sha256sum bot.zip inst.sh > SHA256SUMS
+      - name: Публикация
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

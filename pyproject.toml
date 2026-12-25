@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srvbot"
+description = "Управление Linux-сервером через Telegram"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+# версии держим одинаковыми с PY_REQS и PY_AI в inst.sh (это проверяет tests/test_project.py)
+dependencies = ["pyTelegramBotAPI==4.37.1", "psutil"]
+
+[project.optional-dependencies]
+ai = ["anthropic==2.25.0"]
+dev = ["pytest>=8", "pyflakes>=3"]
+
+[project.scripts]
+srvbot = "srvbot.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "srvbot.VERSION" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "scripts"]

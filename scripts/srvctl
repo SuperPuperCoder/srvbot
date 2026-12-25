@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# srvctl — единственный способ для srvbot получить права root (через sudo, см. /etc/sudoers.d/srvbot).
+# Каждый аргумент проверяется. Действия, дающие полный root (exec, kill, управление любыми
+# службами), работают только при ALLOW_ADMIN=1 в /etc/srvbot/policy. Поставь там ALLOW_ADMIN=0 —
+# и даже взломанный srvbot не сможет выполнить свой код от root.
+set -uo pipefail
+export LC_ALL=C.UTF-8
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# ============================ НАСТРОЙКИ ============================
+BOTS_D=/etc/srvbot/bots.d        # реестр ботов (один файл на бота, ведёт inst.sh)
+UPDATE_LOG=/var/log/vps-autoupdate.log
+POLICY=/etc/srvbot/policy
+EXEC_TIMEOUT=120
+# ===================================================================
+
+# Выбор пользователя из config.env (bash inst.sh services). Файл только разбирается, каждое значение проверяется.
+CONF=/etc/srvbot/config.env
+conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1; }
+BASE_UNITS="fail2ban"             # службы без PIN, кроме ботов из реестра
+for u in $(conf MANAGED_UNITS); do
+  [[ $u =~ ^[A-Za-z0-9_.@-]{1,64}$ && $u != srvbot ]] && BASE_UNITS="$BASE_UNITS $u"
+done
+PANEL_PORT=$(conf PANEL_PORT)     # порт веб-панели; пусто — панели нет
+[[ $PANEL_PORT =~ ^[0-9]{1,5}$ ]] || PANEL_PORT=""
+BASE_SECRETS=$CONF                # чьи права проверяет аудит, кроме секретов ботов
+for f in $(conf SECRET_FILES); do
+  [[ $f =~ ^/[A-Za-z0-9._/-]+$ && $f != *..* ]] && BASE_SECRETS="$BASE_SECRETS $f"
+done
+
+in_list() { local x=$1 i; shift; for i in "$@"; do [ "$i" = "$x" ] && return 0; done; return 1; }
+chk() { echo "$1|$2"; }
+admin_allowed() { grep -qsx 'ALLOW_ADMIN=1' "$POLICY" || { echo "запрещено политикой ($POLICY)"; exit 3; }; }
+valid_unit() { [[ $1 =~ ^[A-Za-z0-9@:._-]{1,120}$ ]] || { echo "недопустимое имя службы"; exit 2; }; }
+# srvbot работает в песочнице (часть ФС только для чтения) — записывающие действия
+# выполняем в отдельной временной службе systemd, вне песочницы
+outside() { systemd-run --quiet --wait --pipe --collect "$@" < /dev/null; }
+outside_in() { systemd-run --quiet --wait --pipe --collect "$@"; }   # с передачей stdin
+valid_path() { [[ ${1:-} == /* && ${#1} -le 1024 && $1 != *$'\n'* ]] || { echo "недопустимый путь"; exit 2; }; }
+valid_src() { [[ $1 == any || $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ || $1 =~ ^[0-9a-fA-F:]{2,39}(/[0-9]{1,3})?$ ]] \
+  || { echo "источник: any, IP или подсеть"; exit 2; }; }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || { echo "порт: число или диапазон 1000:2000"; exit 2; }; }
+valid_cname() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "недопустимое имя контейнера"; exit 2; }; }
+
+# ---- реестр ботов: /etc/srvbot/bots.d/<id>.conf, строки KEY="значение".
+# Файл только разбирается (не выполняется); владелец root, srvbot его менять не может.
+bot_load() {   # bot_load <id> → B_DIR, B_UNITS, B_CHECK, B_SECRETS, B_TITLE
+  local f="$BOTS_D/${1:-}.conf" line rx='^(TITLE|DIR|UNITS|CHECK|SECRETS)="([^"]*)"' u
+  [[ ${1:-} =~ ^[a-z0-9_-]{1,16}$ && -f $f ]] || return 1
+  local TITLE="" DIR="" UNITS="" CHECK="" SECRETS=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ $rx ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
+  done < "$f"
+  [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ && $DIR != *..* && -n $UNITS ]] || return 1
+  for u in $UNITS; do [[ $u =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || return 1; done
+  B_TITLE=${TITLE:-$1} B_DIR=$DIR B_UNITS=$UNITS B_CHECK=$CHECK B_SECRETS=$SECRETS
+}
+bot_ids() { local f; for f in "$BOTS_D"/*.conf; do [ -f "$f" ] && basename "$f" .conf; done; return 0; }
+ctl_units() {   # службы, которыми бот управляет без PIN
+  local id; echo "$BASE_UNITS"
+  for id in $(bot_ids); do bot_load "$id" && echo "$B_UNITS"; done; return 0
+}
+all_secrets() {
+  local id f; echo "$BASE_SECRETS"
+  for id in $(bot_ids); do
+    bot_load "$id" || continue
+    for f in $B_SECRETS; do [[ $f != *..* ]] && echo "$B_DIR/$f"; done
+  done; return 0
+}
+
+# ---- деплой
+BK=/var/backups/srvbot-deploy
+deploy_target() {   # → DIR, UNITS, CHECK, V (venv или пусто)
+  bot_load "${1:-}" || { echo "неизвестный бот"; exit 2; }
+  DIR=$B_DIR UNITS=$B_UNITS CHECK=$B_CHECK
+  [ -d "$DIR" ] || { echo "нет папки $DIR"; exit 2; }
+  V=""
+  for v in "$DIR/.venv" "$DIR/venv" "$DIR/env"; do [ -x "$v/bin/python" ] && { V=$v; break; }; done
+}
+start_check() {  # запускает службы, печатает упавшие
+  local u bad=""
+  # shellcheck disable=SC2086
+  systemctl start $UNITS 2>/dev/null
+  sleep 10
+  for u in $UNITS; do systemctl is-active -q "$u" || bad="$bad $u"; done
+  echo "$bad"
+}
+restore_backup() {  # $1 — архив
+  # shellcheck disable=SC2086
+  systemctl stop $UNITS 2>/dev/null
+  tar xzf "$1" -C "$DIR" || { echo "❌ не удалось распаковать бэкап"; return 1; }
+  if [ -n "$V" ] && [ -f "$DIR/requirements.txt" ]; then
+    "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" 2>&1 | tail -n 3
+  fi
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  svc)
+    act=${1:-}; unit=${2:-}
+    in_list "$act" start stop restart || { echo "недопустимое действие"; exit 2; }
+    # shellcheck disable=SC2086
+    in_list "$unit" $(ctl_units) || { echo "недопустимая служба"; exit 2; }
+    systemctl "$act" "$unit" 2>&1; rc=$?
+    sleep 1; echo "состояние: $(systemctl is-active "$unit")"; exit $rc
+    ;;
+
+  svcany)
+    admin_allowed
+    act=${1:-}; unit=${2:-}
+    in_list "$act" start stop restart enable disable || { echo "недопустимое действие"; exit 2; }
+    valid_unit "$unit"
+    case "$unit" in srvbot|srvbot.service) echo "srvbot управляется через свой раздел"; exit 2 ;; esac
+    logger -t srvbot-admin -- "svcany $act $unit"
+    systemctl "$act" "$unit" 2>&1; rc=$?
+    sleep 1; echo "состояние: $(systemctl is-active "$unit")"; exit $rc
+    ;;
+
+  kill)
+    admin_allowed
+    pid=${1:-}; sig=${2:-}
+    [[ $pid =~ ^[0-9]{1,8}$ ]] && [ "$pid" -gt 1 ] || { echo "недопустимый PID"; exit 2; }
+    in_list "$sig" TERM KILL HUP INT || { echo "недопустимый сигнал"; exit 2; }
+    [ "$(readlink /proc/"$pid"/exe 2>/dev/null)" = "/usr/lib/systemd/systemd" ] && { echo "это systemd, нельзя"; exit 2; }
+    logger -t srvbot-admin -- "kill -$sig $pid ($(tr '\0' ' ' < /proc/"$pid"/cmdline 2>/dev/null | head -c 200))"
+    kill -s "$sig" "$pid" && echo "сигнал $sig отправлен"
+    ;;
+
+  exec)
+    # команда приходит через stdin (не через аргументы — не видна в списке процессов)
+    admin_allowed
+    cwd=${1:-/root}
+    [[ $cwd == /* && ${#cwd} -le 300 ]] || cwd=/root
+    c=$(head -c 8192)
+    [ -n "$c" ] || { echo "пустая команда"; exit 2; }
+    logger -t srvbot-exec -- "cwd=$cwd cmd=$c"
+    # shellcheck disable=SC2016
+    systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec="$EXEC_TIMEOUT" \
+      -E HOME=/root -E TERM=dumb -E LANG=C.UTF-8 -E SRVBOT_CWD="$cwd" -E SRVBOT_CMD="$c" \
+      /bin/bash -c 'cd -- "$SRVBOT_CWD" 2>/dev/null || cd /root; eval "$SRVBOT_CMD"; rc=$?; printf "\n__SRVBOT__ %s %s\n" "$rc" "$PWD"' \
+      < /dev/null 2>&1 | head -c 400000
+    ;;
+
+  schedule)
+    mode=${1:-}; t=${2:-04:30}
+    in_list "$mode" daily weekly off || { echo "режим: daily|weekly|off"; exit 2; }
+    [[ $t =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { echo "время ЧЧ:ММ"; exit 2; }
+    outside /usr/local/sbin/srvctl _schedule "$mode" "$t"
+    ;;
+  _schedule)
+    mode=$1; t=$2
+    [[ $t =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || exit 2
+    if [ "$mode" = off ]; then systemctl disable --now vps-autoupdate.timer 2>&1; echo "выключено"; exit 0; fi
+    if [ "$mode" = daily ]; then cal="*-*-* $t:00"; elif [ "$mode" = weekly ]; then cal="Sun *-*-* $t:00"; else exit 2; fi
+    d=/etc/systemd/system/vps-autoupdate.timer.d
+    mkdir -p "$d"
+    printf '[Timer]\nOnCalendar=\nOnCalendar=%s\n' "$cal" > "$d/override.conf"
+    systemctl daemon-reload
+    systemctl enable -q vps-autoupdate.timer
+    systemctl restart vps-autoupdate.timer
+    echo "расписание: $cal"
+    ;;
+
+  update)  systemctl start --no-block vps-autoupdate.service && echo "запущено" ;;
+  aptcheck) apt-get update -qq 2>&1 | tail -n 3; echo "ok" ;;
+  updlog)
+    [ -f "$UPDATE_LOG" ] || { echo "лога ещё нет"; exit 0; }
+    tac "$UPDATE_LOG" | awk '{print} /=+ старт =+/{exit}' | tac | tail -n 80
+    ;;
+  reboot)
+    systemd-run --on-active=5 --timer-property=AccuracySec=1s /bin/systemctl reboot >/dev/null 2>&1 \
+      && echo "перезагрузка через 5 секунд"
+    ;;
+  f2b)
+    fail2ban-client status 2>&1 || exit 1
+    for j in $(fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
+      echo "== $j"; fail2ban-client status "$j"
+    done
+    ;;
+  unban)
+    ip=${1:-}
+    [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $ip =~ ^[0-9a-fA-F:]{2,39}$ ]] || { echo "это не IP-адрес"; exit 2; }
+    fail2ban-client unban "$ip"
+    ;;
+  ufw)    ufw status verbose ;;
+  ports)  ss -Htulpn ;;
+  conns)  ss -Htunp state established ;;
+
+  # ================================================= файлы (всё под PIN)
+  ls)
+    admin_allowed; p=${1:-/root}; valid_path "$p"
+    [ -d "$p" ] || { echo "нет такой папки"; exit 2; }
+    find "$p" -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%TY-%Tm-%Td %TH:%TM\t%m\t%u\t%f\n' 2>/dev/null | head -n 3000
+    ;;
+  stat)
+    admin_allowed; valid_path "${1:-}"
+    stat --printf '%F\t%s\t%y\t%a\t%U:%G\n' -- "$1"
+    ;;
+  head)
+    admin_allowed; valid_path "${1:-}"; [ -f "$1" ] || { echo "не файл"; exit 2; }
+    if [ ! -s "$1" ]; then :; elif grep -qI . -- "$1" 2>/dev/null; then head -c 65536 -- "$1"; else echo "__BINARY__"; fi
+    ;;
+  get)
+    admin_allowed; valid_path "${1:-}"; [ -f "$1" ] || { echo "не файл" >&2; exit 2; }
+    [ "$(stat -c %s -- "$1")" -le 49000000 ] || { echo "файл больше 49 МБ — Telegram не пропустит" >&2; exit 4; }
+    cat -- "$1"
+    ;;
+  put)
+    admin_allowed; valid_path "${1:-}"
+    outside_in /usr/local/sbin/srvctl _put "$1"
+    ;;
+  _put)
+    admin_allowed; valid_path "${1:-}"; p=$1; d=$(dirname -- "$p")
+    [ -d "$d" ] || { echo "нет папки $d"; exit 2; }
+    if [ -e "$p" ]; then
+      [ -f "$p" ] || { echo "по этому пути не файл"; exit 2; }
+      cp -p -- "$p" "$p.bak-$(date +%Y%m%d-%H%M%S)"
+    fi
+    tmp=$(mktemp "$d/.srvbot-upload.XXXXXX") || exit 1
+    head -c 52428800 > "$tmp"
+    if [ -e "$p" ]; then chmod --reference="$p" "$tmp"; chown --reference="$p" "$tmp"; else chmod 600 "$tmp"; fi
+    mv -f -- "$tmp" "$p" && echo "сохранено: $p ($(stat -c %s -- "$p") байт)"
+    ;;
+  rm)
+    admin_allowed; valid_path "${1:-}"
+    outside /usr/local/sbin/srvctl _rm "$1"
+    ;;
+  _rm)
+    admin_allowed; valid_path "${1:-}"
+    p=$(realpath -m -- "$1")
+    case "$p" in
+      /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/usr|/var|/tmp|\
+      /boot/*|/proc/*|/sys/*|/dev/*|/etc/ssh|/etc/ssh/*|/etc/sudoers*|/etc/passwd|/etc/shadow|/etc/group|\
+      /etc/fstab|/root/.ssh|/root/.ssh/*|/usr/local/sbin/srvctl|/etc/srvbot|/etc/srvbot/*)
+        echo "это системный путь — удалять запрещено"; exit 2 ;;
+    esac
+    if [ -d "$p" ] && [ ! -L "$p" ]; then
+      rmdir -- "$p" 2>/dev/null && echo "папка удалена" || { echo "папка не пуста — удали через терминал"; exit 2; }
+    else
+      rm -f -- "$p" && echo "удалено"
+    fi
+    ;;
+  du)
+    p=${1:-/}; valid_path "$p"
+    timeout 90 du -x -d1 -B1 -- "$p" 2>/dev/null | sort -rn | head -n 16
+    ;;
+
+  # ================================================= фаервол
+  ufwlist) ufw status numbered ;;
+  ufwadd|_ufwadd)
+    admin_allowed
+    act=${1:-}; proto=${2:-}; port=${3:-}; src=${4:-any}
+    in_list "$act" allow deny limit || { echo "действие: allow|deny|limit"; exit 2; }
+    in_list "$proto" tcp udp any || { echo "протокол: tcp|udp|any"; exit 2; }
+    valid_port "$port"; valid_src "$src"
+    [[ $port == *:* && $proto == any ]] && { echo "для диапазона портов укажи tcp или udp"; exit 2; }
+    [ "$act" = deny ] && [ "$src" = any ] && [ "$port" = 22 ] && { echo "запретить SSH для всех нельзя — потеряешь доступ"; exit 2; }
+    if [ "$cmd" = ufwadd ]; then outside /usr/local/sbin/srvctl _ufwadd "$act" "$proto" "$port" "$src"; exit $?; fi
+    args=("$act"); [ "$proto" != any ] && args+=(proto "$proto")
+    ufw "${args[@]}" from "$src" to any port "$port"
+    ;;
+  ufwdel|_ufwdel)
+    admin_allowed; n=${1:-}; [[ $n =~ ^[0-9]{1,4}$ ]] || { echo "номер правила"; exit 2; }
+    if [ "$cmd" = ufwdel ]; then outside /usr/local/sbin/srvctl _ufwdel "$n"; exit $?; fi
+    list=$(ufw status numbered)
+    line=$(echo "$list" | grep -E "^\[ *$n\]")
+    [ -n "$line" ] || { echo "нет правила $n"; exit 2; }
+    sshrx='\] +(22(/tcp)?|OpenSSH)( \(v6\))? +(ALLOW|LIMIT)'
+    if echo "$line" | grep -qE "$sshrx"; then
+      if echo "$line" | grep -q '(v6)'; then cnt=$(echo "$list" | grep -E "$sshrx" | grep -c '(v6)')
+      else cnt=$(echo "$list" | grep -E "$sshrx" | grep -vc '(v6)'); fi
+      [ "$cnt" -le 1 ] && { echo "это последнее правило, разрешающее SSH — не удаляю"; exit 2; }
+    fi
+    ufw --force delete "$n"
+    ;;
+  ufwban|_ufwban)
+    admin_allowed; ip=${1:-}; valid_src "$ip"; [ "$ip" = any ] && exit 2
+    if [ "$cmd" = ufwban ]; then outside /usr/local/sbin/srvctl _ufwban "$ip"; exit $?; fi
+    ufw prepend deny from "$ip" to any
+    ;;
+  ufwrestrict|_ufwrestrict)
+    admin_allowed; port=${1:-}; ip=${2:-}
+    [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$port" != 22 ] || { echo "порт (кроме 22)"; exit 2; }
+    valid_src "$ip"; [ "$ip" = any ] && exit 2
+    if [ "$cmd" = ufwrestrict ]; then outside /usr/local/sbin/srvctl _ufwrestrict "$port" "$ip"; exit $?; fi
+    ufw allow proto tcp from "$ip" to any port "$port" || exit 1
+    for n in $(ufw status numbered | grep -E "^\[ *[0-9]+\] +$port(/tcp)?( \(v6\))? +ALLOW IN +Anywhere" \
+               | sed -E 's/^\[ *([0-9]+)\].*/\1/' | sort -rn); do
+      ufw --force delete "$n"
+    done
+    echo "порт $port теперь открыт только для $ip"
+    ;;
+
+  # ================================================= docker
+  dps)
+    command -v docker >/dev/null || { echo "__NODOCKER__"; exit 0; }
+    docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}' 2>&1
+    ;;
+  dstats)
+    if [ -n "${1:-}" ]; then valid_cname "$1"; set -- "$1"; fi
+    docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}' "$@" 2>&1
+    ;;
+  dinfo)
+    valid_cname "${1:-}"
+    docker inspect --format '{{.Config.Image}}|{{.State.Status}}|{{.State.StartedAt}}|{{.HostConfig.RestartPolicy.Name}}|{{.RestartCount}}|{{range $p, $c := .NetworkSettings.Ports}}{{$p}}{{if $c}}→{{(index $c 0).HostIp}}:{{(index $c 0).HostPort}}{{end}} {{end}}' "$1" 2>&1
+    ;;
+  dlogs)  valid_cname "${1:-}"; docker logs --tail 80 "$1" 2>&1 ;;
+  dact)
+    admin_allowed; in_list "${1:-}" start stop restart rm || { echo "недопустимое действие"; exit 2; }
+    valid_cname "${2:-}"; logger -t srvbot-admin -- "docker $1 $2"; docker "$1" "$2" 2>&1
+    ;;
+  dprune) admin_allowed; docker system prune -f 2>&1 | tail -n 3 ;;
+  ddf)    docker system df 2>&1 ;;
+
+  # ================================================= обслуживание
+  cleaninfo)
+    echo "apt|$(du -sb /var/cache/apt 2>/dev/null | cut -f1)"
+    echo "journal|$(du -sb /var/log/journal 2>/dev/null | cut -f1)"
+    echo "logs|$(find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+    echo "tmp|$(find /tmp /var/tmp -xdev -type f -atime +7 -not -path '/tmp/systemd-private-*' -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+    echo "autoremove|$(apt-get -s autoremove 2>/dev/null | grep -c '^Remv')"
+    echo "kernels|$(dpkg -l 'linux-image-[0-9]*' 2>/dev/null | awk '/^ii/{print $2}' | wc -l)"
+    if command -v docker >/dev/null; then
+      echo "docker|$(docker system df --format '{{.Type}}: {{.Reclaimable}}' 2>/dev/null | paste -sd ';' -)"
+    fi
+    ;;
+  clean)
+    in_list "${1:-}" apt journal logs tmp autoremove docker || { echo "что чистить?"; exit 2; }
+    outside /usr/local/sbin/srvctl _clean "$1"
+    ;;
+  _clean)
+    case "${1:-}" in
+      apt)        apt-get clean && echo "кэш apt очищен" ;;
+      journal)    journalctl --vacuum-size=100M --vacuum-time=14d 2>&1 | tail -n 1 ;;
+      logs)       find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete && echo "старые логи удалены" ;;
+      tmp)        find /tmp /var/tmp -xdev -type f -atime +7 -not -path '/tmp/systemd-private-*' -delete 2>/dev/null
+                  echo "временные файлы старше 7 дней удалены" ;;
+      autoremove) DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge 2>&1 | tail -n 3 ;;
+      docker)     docker system prune -f 2>&1 | tail -n 2 ;;
+      *) exit 2 ;;
+    esac
+    ;;
+
+  # ================================================= деплой ботов
+  deploy)
+    admin_allowed; deploy_target "${1:-}"
+    systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec=1800 /usr/local/sbin/srvctl _deploy "$1" 2>&1
+    ;;
+  backups)
+    deploy_target "${1:-}"
+    for f in $(ls -1t "$BK/$1"-*.tar.gz 2>/dev/null | head -n 5); do printf '%s\t%s\n' "$(basename "$f")" "$(stat -c %s "$f")"; done
+    ;;
+  rollback|_rollback)
+    admin_allowed; deploy_target "${1:-}"
+    [[ ${2:-} =~ ^$1-[0-9]{8}-[0-9]{6}\.tar\.gz$ && -f $BK/${2:-} ]] || { echo "нет такого бэкапа"; exit 2; }
+    if [ "$cmd" = rollback ]; then outside /usr/local/sbin/srvctl _rollback "$1" "$2"; exit $?; fi
+    echo "⏪ Восстанавливаю $2"
+    restore_backup "$BK/$2" || { echo "RESULT fail"; exit 1; }
+    bad=$(start_check)
+    if [ -z "$bad" ]; then echo "✅ Работает: $UNITS"; echo "RESULT ok"; else echo "❌ Не запустилось:$bad"; echo "RESULT fail"; fi
+    ;;
+  _deploy)
+    admin_allowed; deploy_target "${1:-}"; T=$1
+    mkdir -p -m 700 "$BK"
+    W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+    head -c 104857600 > "$W/new.zip"
+    SRC=$(python3 - "$W/new.zip" "$W/x" <<'PY'
+import os, sys, zipfile
+try:
+    z = zipfile.ZipFile(sys.argv[1])
+except zipfile.BadZipFile:
+    sys.exit("это не zip-архив")
+total = 0
+for i in z.infolist():
+    p = os.path.normpath(i.filename)
+    if p.startswith("..") or os.path.isabs(p):
+        sys.exit("опасный путь в архиве: " + i.filename)
+    total += i.file_size
+    if total > 500 * 1024 * 1024:
+        sys.exit("после распаковки больше 500 МБ")
+for i in z.infolist():
+    out = z.extract(i, sys.argv[2])
+    mode = (i.external_attr >> 16) & 0o777
+    if mode and not i.is_dir():
+        os.chmod(out, mode)
+top = [e for e in os.listdir(sys.argv[2]) if e != "__MACOSX"]
+one = os.path.join(sys.argv[2], top[0]) if len(top) == 1 else ""
+print(one if one and os.path.isdir(one) else sys.argv[2])
+PY
+) || { echo "❌ архив не прошёл проверку"; echo "RESULT fail"; exit 1; }
+    if [ -n "$CHECK" ]; then
+      found=""
+      for c in $CHECK; do [[ $c != *..* && -e $SRC/$c ]] && found=1; done
+      [ -n "$found" ] || { echo "❌ архив не похож на этого бота (нет: $CHECK)"; echo "RESULT fail"; exit 1; }
+    fi
+    B="$BK/$T-$(date +%Y%m%d-%H%M%S).tar.gz"
+    echo "📦 Бэкап текущей версии: $(basename "$B")"
+    tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
+      || { echo "❌ бэкап не удался — ничего не меняю"; echo "RESULT fail"; exit 1; }
+    chmod 600 "$B"
+    ls -1t "$BK/$T"-*.tar.gz | tail -n +6 | xargs -r rm -f
+    oldreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
+    echo "⏹ Останавливаю: $UNITS"
+    # shellcheck disable=SC2086
+    systemctl stop $UNITS
+    python3 - "$SRC" "$DIR" <<'PY'
+import fnmatch, os, shutil, sys
+src, dst = sys.argv[1:3]
+SKIP = {".venv", "venv", "env", "__pycache__", ".git", "build", "__MACOSX"}
+KEEP = [".env", "*.env", "*.db", "*.sqlite", "*.sqlite3", "*.session", "*.pem", "*.key", "data/*", "config/*.json"]
+n = kept = 0
+for root, dirs, files in os.walk(src):
+    dirs[:] = [d for d in dirs if d not in SKIP]
+    for f in files:
+        rel = os.path.relpath(os.path.join(root, f), src)
+        target = os.path.join(dst, rel)
+        if os.path.exists(target) and any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(f, p) for p in KEEP):
+            print("🔒 оставил твой:", rel)
+            kept += 1
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        sp = os.path.join(root, f)
+        old = os.stat(target).st_mode & 0o7777 if os.path.exists(target) else None
+        if os.path.islink(target):
+            os.unlink(target)
+            old = None
+        shutil.copyfile(sp, target)
+        os.chmod(target, (old | (os.stat(sp).st_mode & 0o111)) if old is not None else os.stat(sp).st_mode & 0o777)
+        n += 1
+print(f"📄 Обновлено файлов: {n}, сохранено твоих: {kept}")
+PY
+    fail=""
+    newreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
+    if [ -n "$V" ] && [ -f "$DIR/requirements.txt" ] && [ "$oldreq" != "$newreq" ]; then
+      echo "📚 requirements.txt изменился — ставлю зависимости"
+      "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" > "$W/pip.log" 2>&1 \
+        || { tail -n 8 "$W/pip.log"; fail=1; }
+    fi
+    if [ -z "$fail" ]; then
+      echo "▶️ Запускаю"
+      bad=$(start_check)
+      if [ -z "$bad" ]; then echo "✅ Работает: $UNITS"; echo "RESULT ok"; exit 0; fi
+      echo "❌ Не запустилось:$bad"
+      for u in $bad; do journalctl -u "$u" -n 8 --no-pager -o cat; done
+    fi
+    echo "⏪ Откатываю на $(basename "$B")"
+    restore_backup "$B"
+    bad=$(start_check)
+    if [ -z "$bad" ]; then echo "RESULT rolledback"; else echo "RESULT fail"; fi
+    ;;
+
+  audit)
+    s=$(sshd -T 2>/dev/null)
+    v() { echo "$s" | awk -v k="$1" '$1==k {print $2; exit}'; }
+    if [ "$(v passwordauthentication)" = no ]; then chk ok "SSH: вход по паролю выключен"
+    else chk warn "SSH: разрешён вход по паролю"; fi
+    case "$(v permitrootlogin)" in
+      no) chk ok "SSH: вход root запрещён" ;;
+      without-password|prohibit-password) chk ok "SSH: root входит только по ключу" ;;
+      *) chk warn "SSH: root может войти по паролю" ;;
+    esac
+    if [ "$(v x11forwarding)" = no ]; then chk ok "SSH: X11Forwarding выключен"
+    else chk warn "SSH: X11Forwarding включён"; fi
+    mat=$(v maxauthtries)
+    if [ -n "$mat" ] && [ "$mat" -le 3 ]; then chk ok "SSH: MaxAuthTries $mat"
+    else chk warn "SSH: MaxAuthTries ${mat:-?} (лучше 3)"; fi
+    if ufw status | grep -q "Status: active"; then chk ok "Фаервол ufw включён"
+    else chk warn "Фаервол ufw выключен"; fi
+    if [ -n "$PANEL_PORT" ]; then
+      if ufw status | grep -qE "^${PANEL_PORT}(/tcp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere"; then
+        chk warn "Веб-панель (порт $PANEL_PORT) открыта всему интернету"
+      else chk ok "Веб-панель (порт $PANEL_PORT) не открыта всем"; fi
+    fi
+    if systemctl is-active -q fail2ban; then chk ok "fail2ban работает"; else chk warn "fail2ban не работает"; fi
+    if grep -qs 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades; then chk ok "Ежедневные патчи Ubuntu включены"
+    else chk warn "Ежедневные патчи Ubuntu выключены"; fi
+    if systemctl is-enabled -q vps-autoupdate.timer 2>/dev/null; then chk ok "Автообновление по расписанию включено"
+    else chk warn "Автообновление по расписанию выключено"; fi
+    if [ -f /var/run/reboot-required ]; then chk warn "Нужна перезагрузка для применения обновлений"
+    else chk ok "Перезагрузка не требуется"; fi
+    n=$(apt list --upgradable 2>/dev/null | grep -c -- '-security' || true)
+    if [ "${n:-0}" -eq 0 ]; then chk ok "Нет ожидающих обновлений безопасности"
+    else chk warn "Ждут установки обновлений безопасности: $n"; fi
+    bad=0
+    for f in $(all_secrets); do
+      [ -e "$f" ] || continue
+      m=$(stat -c %a "$f")
+      if [ $(( 8#$m & 8#077 )) -ne 0 ]; then chk warn "Права $m на $f (нужно 600)"; bad=1; fi
+    done
+    [ $bad = 0 ] && chk ok "Файлы с секретами закрыты от чужих"
+    for u in $(ctl_units); do
+      [[ " $BASE_UNITS " == *" $u "* ]] && continue
+      systemctl cat "$u" >/dev/null 2>&1 || continue
+      usr=$(systemctl show -p User --value "$u")
+      if [ -z "$usr" ] || [ "$usr" = root ]; then chk info "$u работает от root"; fi
+    done
+    if grep -qsx 'ALLOW_ADMIN=1' "$POLICY"; then chk info "Терминал в боте включён (под PIN)"; fi
+    if command -v docker >/dev/null && [ -n "$(docker ps -q 2>/dev/null)" ]; then
+      if docker ps --format '{{.Ports}}' | grep -qE '0\.0\.0\.0:|\[::\]:|:::'; then
+        chk warn "Docker публикует порты наружу (в обход ufw)"
+      else chk ok "Docker не публикует порты наружу"; fi
+    fi
+    k=$(grep -cE '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys 2>/dev/null || true)
+    chk info "SSH-ключей у root: ${k:-0}"
+    ;;
+
+  *)
+    echo "использование: srvctl {svc|svcany|kill|exec|schedule|update|aptcheck|updlog|reboot|f2b|unban|ufw|ports|conns|audit"
+    echo "  ls|stat|head|get|put|rm|du | ufwlist|ufwadd|ufwdel|ufwban|ufwrestrict | dps|dstats|dinfo|dlogs|dact|dprune|ddf"
+    echo "  cleaninfo|clean | deploy|backups|rollback}"
+    exit 2
+    ;;
+esac

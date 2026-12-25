@@ -1,0 +1,94 @@
+"""Форматирование текста: чистые функции без побочных эффектов."""
+import html
+import re
+import time
+
+esc = html.escape
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+def pre(text, limit=3500):
+    if len(text) > limit:
+        text = "…\n" + text[-limit:]
+    return f"<pre>{esc(text)}</pre>"
+
+
+def cut(text, limit=4000):
+    return text if len(text) <= limit else text[:limit] + "\n…"
+
+
+def human(b, unit="Б"):
+    for u in ("", "К", "М", "Г", "Т"):
+        if abs(b) < 1024 or u == "Т":
+            return f"{b:.0f} {u}{unit}" if u == "" else f"{b:.1f} {u}{unit}"
+        b /= 1024
+    return str(b)
+
+
+def rate(bps):
+    bits = bps * 8
+    if bits < 1000:
+        return f"{bits:.0f} бит/с"
+    if bits < 1e6:
+        return f"{bits / 1e3:.1f} Кбит/с"
+    if bits < 1e9:
+        return f"{bits / 1e6:.1f} Мбит/с"
+    return f"{bits / 1e9:.2f} Гбит/с"
+
+
+def pbar(p, w=10):
+    f = max(0, min(w, round(p / 100 * w)))
+    return "█" * f + "░" * (w - f)
+
+
+BARS = "▁▂▃▄▅▆▇█"
+
+def spark(vals, width=24, top=None):
+    if not vals:
+        return "нет данных"
+    n = len(vals)
+    step = max(1.0, n / width)
+    out, i = [], 0.0
+    while int(i) < n and len(out) < width:
+        chunk = vals[int(i):max(int(i + step), int(i) + 1)]
+        out.append(sum(chunk) / len(chunk))
+        i += step
+    hi = top or max(out) or 1
+    return "".join(BARS[min(7, int(v / hi * 7.999))] for v in out)
+
+
+def fmt_td(s):
+    d, s = divmod(int(s), 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    return f"{d} д {h} ч {m} мин" if d else f"{h} ч {m} мин"
+
+
+def ago(ts):
+    s = int(time.time() - ts)
+    return "только что" if s < 60 else f"{s // 60} мин назад" if s < 3600 else f"{s // 3600} ч назад"
+
+
+def to_int(v, default=0):
+    """Число из вывода внешней программы: мусор → default, а не исключение."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def plain(text):
+    """HTML-сообщение → обычный текст (запасной вариант, если Telegram не принял разметку)."""
+    return html.unescape(re.sub(r"</?[a-z]+(\s[^<>]*)?>", "", text))
+
+
+def chunks(text, size=3500):
+    """Режет длинный текст на части для Telegram, по возможности по переводам строк."""
+    out = []
+    while len(text) > size:
+        i = text.rfind("\n", size // 2, size)
+        i = size if i < 0 else i
+        out.append(text[:i])
+        text = text[i:].lstrip("\n")
+    if text:
+        out.append(text)
+    return out

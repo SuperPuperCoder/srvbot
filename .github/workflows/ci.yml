@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[ai,dev]"
+      - run: python -m pyflakes src scripts tests
+      - run: python -m pytest
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash -n inst.sh && bash -n scripts/srvctl && bash -n scripts/vps-autoupdate.sh
+      - run: python3 scripts/build.py --out dist/bot.zip
+      - run: cp inst.sh dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: srvbot
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,177 @@
+"""Тесты не ходят в сеть и ничего не запускают на машине: Telegram и srvctl подменены."""
+import hashlib
+import os
+import sys
+import tempfile
+import types as pytypes
+from pathlib import Path
+
+PIN = "135790"
+ADMIN = 1001
+_salt = bytes(16)
+_hash = hashlib.scrypt(PIN.encode(), salt=_salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
+for _k in [k for k in os.environ if k.startswith(("AI_", "ANTHROPIC_"))]:
+    del os.environ[_k]
+os.environ.update({
+    "BOT_TOKEN": "123456789:" + "t" * 35, "ADMIN_IDS": str(ADMIN), "TERMINAL_PIN_HASH": f"scrypt:{_salt.hex()}:{_hash}",
+    "AI_API_KEY": "test-key-000000", "AI_BASE_URL": "https://ai.test/v1", "STATE_DIRECTORY": tempfile.mkdtemp()})
+if not hasattr(os, "getloadavg"):   # Windows
+    os.getloadavg = lambda: (0.1, 0.2, 0.3)
+
+import psutil  # noqa: E402
+import pytest  # noqa: E402
+
+from srvbot import auth, router, routes, tg  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+if sys.platform == "win32":
+    psutil.users = lambda: []
+
+
+class FakeBot:
+    """Запоминает отправленное и проверяет ограничения Telegram."""
+
+    def __init__(self):
+        self.sent = []
+        self.files = {}
+
+    def _out(self, cid, text, markup):
+        assert text and len(text) <= 4096
+        for row in markup.keyboard if markup else []:
+            for b in row:
+                assert 0 < len(b.callback_data.encode()) <= 64
+                router.resolve(b.callback_data)   # каждая показанная кнопка обязана куда-то вести
+        self.sent.append((text, markup))
+        return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=cid, type="private"), message_id=len(self.sent))
+
+    def send_message(self, cid, text, reply_markup=None, **_):
+        return self._out(cid, text, reply_markup)
+
+    def edit_message_text(self, text, cid, mid, reply_markup=None, **_):
+        return self._out(cid, text, reply_markup)
+
+    def send_document(self, cid, doc, caption=""):
+        self.sent.append(("FILE " + caption, None))
+
+    def get_file(self, file_id):
+        return pytypes.SimpleNamespace(file_path=file_id)
+
+    def download_file(self, path):
+        return self.files[path]
+
+    def __getattr__(self, name):
+        if name in ("delete_message", "leave_chat", "answer_callback_query", "send_chat_action"):
+            return lambda *a, **k: None
+        raise AttributeError(name)
+
+    @property
+    def last(self):
+        return self.sent[-1][0]
+
+    @property
+    def buttons(self):
+        """Кнопки последнего сообщения: {текст: данные}."""
+        kb = self.sent[-1][1]
+        return {b.text: b.callback_data for row in kb.keyboard for b in row} if kb else {}
+
+
+def patch_everywhere(monkeypatch, name, value):
+    """Подменяет имя во всех модулях srvbot, которые его импортировали."""
+    for mod, m in list(sys.modules.items()):
+        if mod.startswith("srvbot") and hasattr(m, name):
+            monkeypatch.setattr(m, name, value)
+
+
+@pytest.fixture
+def bot(monkeypatch):
+    fake = FakeBot()
+    patch_everywhere(monkeypatch, "bot", fake)
+    patch_everywhere(monkeypatch, "bg", lambda fn, *a: fn(*a))
+    auth.SESS.clear()
+    auth._pending.clear()
+    auth._denied.clear()
+    return fake
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Подменяет все запуски программ. calls.reply[команда] = (код, вывод)."""
+    class Calls(list):
+        reply = {}
+    log = Calls()
+    log.reply = {}
+
+    def srvctl(*args, timeout=0, inp=None):
+        log.append((*args, inp) if inp is not None else args)
+        return log.reply.get(args[0], (0, ""))
+
+    def run(cmd, timeout=0, inp=None):
+        log.append(tuple(cmd))
+        return log.reply.get(cmd[0], (0, ""))
+
+    def run_raw(args, timeout=0, inp=None):
+        log.append((*args, inp) if inp is not None else tuple(args))
+        rc, out = log.reply.get(args[0], (0, ""))
+        return rc, out.encode(), ""
+    for name, fn in (("srvctl", srvctl), ("run", run), ("run_raw", run_raw)):
+        patch_everywhere(monkeypatch, name, fn)
+    from srvbot.services import caches, systemd
+    monkeypatch.setattr(caches.APT, "val", None)
+    monkeypatch.setattr(caches.AUDIT, "val", None)
+    for fn in (systemd.units_show, systemd.list_services, systemd.timer_info):
+        fn.clear()
+    return log
+
+
+class User:
+    """Действия пользователя в чате."""
+
+    def __init__(self, bot, uid=ADMIN):
+        self.bot, self.uid = bot, uid
+
+    def _msg(self, **kw):
+        return pytypes.SimpleNamespace(
+            chat=pytypes.SimpleNamespace(id=self.uid, type="private"), message_id=1,
+            from_user=pytypes.SimpleNamespace(id=self.uid, first_name="A<b>", username="u"), **kw)
+
+    def press(self, data):
+        m = self._msg()
+        router.on_callback(pytypes.SimpleNamespace(id="1", message=m, from_user=m.from_user, data=data))
+        return self.bot.last if self.bot.sent else ""
+
+    def click(self, text):
+        """Нажать кнопку последнего сообщения по части её текста."""
+        return self.press(next(d for t, d in self.bot.buttons.items() if text in t))
+
+    def say(self, text):
+        """Проводит сообщение через настоящие обработчики telebot в порядке регистрации."""
+        self._deliver(self._msg(text=text, content_type="text"))
+        return self.bot.last if self.bot.sent else ""
+
+    def upload(self, name, data, size=None):
+        self.bot.files["f"] = data
+        doc = pytypes.SimpleNamespace(file_name=name, file_size=len(data) if size is None else size, file_id="f")
+        self._deliver(self._msg(document=doc, text=None, content_type="document"))
+        return self.bot.last
+
+    @staticmethod
+    def _deliver(m):
+        for h in REAL_BOT.message_handlers:
+            if REAL_BOT._test_message_handler(h, m):
+                h["function"](m)
+                return
+        raise AssertionError("сообщение никто не обработал")
+
+    def unlock(self):
+        self.press("term")
+        self.say(PIN)
+        auth.sess(self.uid)["term"] = False
+
+
+REAL_BOT = tg.bot
+assert routes.__all__   # импорт пакета регистрирует все обработчики
+
+
+@pytest.fixture
+def user(bot, calls):
+    return User(bot)

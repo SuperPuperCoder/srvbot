@@ -1,0 +1,141 @@
+"""Сборка, установщик и порядок в репозитории."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import build
+import deploy
+from conftest import ROOT
+
+GIT = shutil.which("git")
+
+
+def find_bash():
+    if sys.platform != "win32":
+        return shutil.which("bash")
+    for up in Path(GIT).parents if GIT else ():   # bash из Git for Windows, а не заглушка WSL из System32
+        if (up / "bin/bash.exe").is_file() and (up / "git-bash.exe").is_file():
+            return str(up / "bin/bash.exe")
+    return None
+
+
+BASH = find_bash()
+
+
+def test_zip_is_complete_and_reproducible(tmp_path):
+    a, b = build.build(tmp_path / "a.zip"), build.build(tmp_path / "b.zip")
+    assert a[2] == b[2]
+    names = set(zipfile.ZipFile(a[0]).namelist())
+    assert {"src/srvbot/__main__.py", "src/srvbot/routes/ai.py", "scripts/srvctl", "scripts/vps-autoupdate.sh"} <= names
+    assert not any("env" in n or "old" in n for n in names)
+
+
+def test_versions_match_installer():
+    inst = (ROOT / "inst.sh").read_text(encoding="utf-8")
+    proj = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pins = re.findall(r'"([A-Za-z]+==[0-9.]+)"', proj)
+    assert len(pins) == 2 and all(f'"{p}"' in inst for p in pins)
+
+
+def test_deploy_commands():
+    conf = deploy.load_config("DEPLOY_HOST=admin@example.com\nDEPLOY_PORT=2222\n# x\nмусор")
+    first, copy, last = deploy.commands(conf, "bot.zip", force=True)
+    assert first[:4] == ["ssh", "-p", "2222", "admin@example.com"] and copy[:3] == ["scp", "-P", "2222"]
+    assert last[-1].endswith("sudo bash inst.sh update --force")
+
+
+@pytest.mark.parametrize("text", ["", "DEPLOY_HOST=-oProxyCommand=x", "DEPLOY_HOST=a b", "DEPLOY_HOST=a\nDEPLOY_DIR=/x;reboot",
+                                  "DEPLOY_HOST=a\nDEPLOY_DIR=/x/../y", "DEPLOY_HOST=a\nDEPLOY_KEY=/no/such/key"])
+def test_deploy_config_is_validated(text):
+    with pytest.raises(SystemExit):
+        deploy.load_config(text)
+
+
+@pytest.mark.skipif(not GIT or not (ROOT / ".git").exists(), reason="не git-репозиторий")
+def test_no_secrets_in_repo():
+    files = subprocess.run([GIT, "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8").stdout.split("\0")
+    rx = re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b|\bsk-[A-Za-z0-9_-]{20,}|smertapi-[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{30,}"
+                    r"|scrypt:[0-9a-f]{32}:[0-9a-f]{64}|BEGIN [A-Z ]*PRIVATE KEY")
+    for name in filter(None, files):
+        p = ROOT / name
+        assert not name.startswith("old/") and not (name.endswith(".env") or name == "state.json"), name
+        if p.is_file():
+            assert not rx.search(p.read_text(encoding="utf-8", errors="replace")), f"похоже на секрет: {name}"
+
+
+@pytest.mark.skipif(not BASH, reason="нужен bash")
+def test_srvctl_reads_user_choice(tmp_path):
+    """Аудит доходит до конца, а службы и порт берутся из config.env; мусор в нём отбрасывается."""
+    (tmp_path / "config.env").write_text("MANAGED_UNITS=nginx $(id) a;b srvbot\nPANEL_PORT=9000\n", encoding="utf-8", newline="\n")
+    text = (ROOT / "scripts/srvctl").read_text(encoding="utf-8").replace("CONF=/etc/srvbot/config.env", "CONF=./config.env")
+    stubs = "systemctl() { echo \"SYS $*\"; }; sshd() { :; }; ufw() { echo 'Status: active'; echo '9000 ALLOW Anywhere'; }; apt() { :; }\n"
+    (tmp_path / "s.sh").write_text(text.replace("cmd=${1:-}\n", stubs + "cmd=${1:-}\n", 1), encoding="utf-8", newline="\n")
+
+    def srvctl(*args):
+        return subprocess.run([BASH, "s.sh", *args], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    r = srvctl("audit")
+    assert "порт 9000) открыта всему" in r.stdout and "SSH-ключей у root" in r.stdout and "unbound" not in r.stderr, r.stderr
+    assert "SYS restart nginx" in srvctl("svc", "restart", "nginx").stdout
+    for unit in ("srvbot", "a;b", "cron"):
+        assert "недопустимая служба" in srvctl("svc", "stop", unit).stdout
+    (tmp_path / "config.env").write_text("PANEL_PORT=\n", encoding="utf-8")
+    assert "панель" not in srvctl("audit").stdout
+
+
+HARNESS = r'''
+set -euo pipefail
+cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCTL=$1/sbin/srvctl#" \
+  -e "s#^readonly AUTOUPD=.*#AUTOUPD=$1/sbin/vps-autoupdate.sh#" -e "s#^readonly UNIT_DIR=.*#UNIT_DIR=$1/units#" \
+  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e '/^main "\$@"/d' inst.sh > lib.sh
+mkdir -p app sbin units
+. ./lib.sh
+chown() { :; }; systemctl() { :; }; wait_active() { return 0; }
+install() { shift 3; mkdir -p "$@"; }   # install -d -m 700 …: в Windows права не меняются
+python3() { "$PY" "$@"; }
+yes() { "$@" || { echo "ОЖИДАЛОСЬ ДА: $*"; exit 1; }; }
+no() { if "$@"; then echo "ОЖИДАЛОСЬ НЕТ: $*"; exit 1; fi; }
+ver() { payload_version "$(code_dir)"; }
+UNIT=units/srvbot.service
+# старая версия одним файлом
+echo 'VERSION = "3.3"' > app/bot.py; echo old > sbin/srvctl; echo old > sbin/vps-autoupdate.sh
+yes [ "$(ver)" = 3.3 ]
+step_unpack; yes payload_differs
+backup_current; OLD=$LAST_BACKUP
+install_payload "$WORK"; write_unit
+yes [ "$(ver)" = "$NEW_VER" ]; no [ -e app/bot.py ]
+yes grep -q -- '-m srvbot' $UNIT; yes grep -q "PYTHONPATH=$APP/src" $UNIT
+no payload_differs
+# изменение любого модуля замечается, лишний модуль не переживает обновление
+echo '# x' >> app/src/srvbot/routes/ai.py; echo > app/src/srvbot/extra.py; yes payload_differs
+install_payload "$WORK"; no [ -e app/src/srvbot/extra.py ]; no payload_differs
+# бэкап пакета и откат на старую раскладку
+sleep 1; backup_current; NEW=$LAST_BACKUP
+restore_from "$OLD"
+yes [ "$(ver)" = 3.3 ]; no [ -e app/src ]; yes [ "$(cat sbin/srvctl)" = old ]
+yes grep -q 'app/bot.py' $UNIT; no grep -q PYTHONPATH $UNIT
+# и снова вперёд, из бэкапа пакета
+restore_from "$NEW"; yes [ "$(ver)" = "$NEW_VER" ]; no payload_differs
+echo ALL-OK
+'''
+
+
+@pytest.mark.skipif(not BASH, reason="нужен bash")
+@pytest.mark.parametrize("source", ["zip", "clone"])
+def test_installer_update_and_rollback(tmp_path, source):
+    shutil.copy(ROOT / "inst.sh", tmp_path)
+    if source == "zip":
+        build.build(tmp_path / "bot.zip")
+    else:
+        shutil.copytree(ROOT / "src", tmp_path / "src")
+        shutil.copytree(ROOT / "scripts", tmp_path / "scripts")
+    (tmp_path / "h.sh").write_text(HARNESS, encoding="utf-8", newline="\n")
+    r = subprocess.run([BASH, "h.sh", tmp_path.as_posix()], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", env={**os.environ, "PY": sys.executable, "PYTHONUTF8": "1"})
+    assert "ALL-OK" in r.stdout, r.stdout + r.stderr

@@ -1,0 +1,19 @@
+# старый монолит — только локально
+/old/
+
+# секреты и состояние
+.env
+*.env
+!.env.example
+state.json
+
+# сборка и кэши
+/bot.zip
+/dist/
+/build/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
