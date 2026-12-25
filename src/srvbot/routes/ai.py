@@ -3,7 +3,7 @@ import secrets
 import threading
 from urllib.parse import urlsplit
 
-from ..auth import sess
+from ..auth import sess, set_mode
 from ..config import AI_MODEL, AI_URL
 from ..router import command, route
 from ..services import ai, mcp
@@ -37,8 +37,7 @@ def ai_chat(ctx):
     if not ai.enabled():
         ctx.show(SETUP, [[BACK]])
         return
-    s = sess(ctx.uid)
-    s["ai"], s["term"] = True, False
+    set_mode(ctx.uid, "ai")
     ctx.show(intro(ctx.uid), ROWS)
 
 
@@ -50,11 +49,11 @@ def ai_new(ctx):
 
 @route("ai:off")
 def ai_off(ctx):
-    sess(ctx.uid)["ai"] = False
+    set_mode(ctx.uid)
     ctx.show("🧠 Чат с ИИ закрыт.", [[BACK]])
 
 
-@command("ai")
+@command("ai", keep=True)
 def c_ai(m):
     uid, question = m.from_user.id, (m.text or "").partition(" ")[2].strip()
     if not ai.enabled():
@@ -62,8 +61,7 @@ def c_ai(m):
     elif question:
         ask_ai(m.chat.id, uid, question)
     else:
-        s = sess(uid)
-        s["ai"], s["term"] = True, False
+        set_mode(uid, "ai")
         send(m.chat.id, intro(uid), kb(ROWS))
 
 
@@ -125,13 +123,13 @@ def _decide(n, ok):
     item["done"].set()
 
 
-@route("ai:ok", str, pin=True)
+@route("ai:ok", str, pin=True, keep=True)
 def approve(ctx, n):
     _decide(n, True)
     ctx.show("✅ Разрешено, выполняю.")
 
 
-@route("ai:no", str)
+@route("ai:no", str, keep=True)
 def refuse(ctx, n):
     _decide(n, False)
     ctx.show("❌ Отказано, ИИ это не сделает.")

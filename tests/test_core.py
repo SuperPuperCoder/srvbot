@@ -29,16 +29,16 @@ def test_required_settings_stop_with_message(fn, raw):
 
 
 @pytest.mark.parametrize("raw", [None, [], 5, {}, {"settings": []}, {"settings": {"report_time": 5, "n_ssh": "да"}},
-                                 {"traffic": {"2026-01-01": "x", "2026-01-02": [1]}, "alerts": 1, "pin": {"1": "x", "2": [1]}, "upd_mtime": "x", "report_day": 1}])
+                                 {"traffic": {"2026-01-01": "x", "2026-01-02": [1]}, "alerts": 1, "pin": {"1": "x", "2": [1]}, "down": {"a": 1}, "upd_mtime": "x", "report_day": 1}])
 def test_broken_state_is_cleaned(raw):
     st = state.clean_state(raw)
-    assert st["settings"] == state.DEFAULTS and st["traffic"] == {} and st["alerts"] == {} and st["pin"] == {}
+    assert st["settings"] == state.DEFAULTS and st["traffic"] == {} and st["alerts"] == {} and st["pin"] == {} and st["down"] == {}
     assert "upd_mtime" not in st and "report_day" not in st
 
 
 def test_valid_state_is_kept():
     raw = {"settings": {**state.DEFAULTS, "report_on": False, "upd_time": "06:00"}, "traffic": {"2026-01-01": [1, 2.5]},
-           "alerts": {"disk": True}, "upd_mtime": 1.5, "report_day": "2026-01-01", "pin": {"1": [2, 0]}}
+           "alerts": {"disk": True}, "upd_mtime": 1.5, "report_day": "2026-01-01", "pin": {"1": [2, 0]}, "down": {"app": True}}
     assert state.clean_state(json.loads(json.dumps(raw))) == raw
 
 

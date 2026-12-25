@@ -5,9 +5,9 @@ import os
 from ..auth import confirm_kb, sess
 from ..router import action, ask_input, on_input, ref, route
 from ..shell import run_raw, srvctl
-from ..text import esc, human, pre, to_int
+from ..text import esc, human, lost_symbols, pre, to_int
 from ..tg import BACK, bg, kb, rk, send, send_file, show
-from ..validators import integer, optional, parent, path_ok
+from ..validators import BadInput, integer, optional, parent, path_ok
 
 log = logging.getLogger("srvbot")
 
@@ -176,6 +176,12 @@ def go_to_input(m, text, _):
 @on_input("edit", pin=True)
 def edit_input(m, _, path):
     text = m.text or ""   # без strip: отступы и пустые строки в файле важны
+    if len(text) >= 4000:   # остаток придёт отдельным сообщением: ждать его нельзя, он затёр бы файл
+        send(m.chat.id, "❌ Слишком длинно: Telegram делит такой текст на части, и файл получился бы обрезанным. "
+                        "Пришли его документом.", kb([[("✏️ Заменить", f"fe:{rk(path)}"), BACK]]))
+        return
+    if lost_symbols(m):
+        raise BadInput("Telegram превратил часть текста в оформление и убрал символы. Пришли содержимое документом")
     data = (text if text.endswith("\n") else text + "\n").encode("utf-8", "replace")
     send(m.chat.id, f"Заменить содержимое <code>{esc(path)}</code> на присланный текст ({len(data)} байт)?\n"
                     "Старая версия сохранится рядом как <code>.bak-дата</code>.",
@@ -193,10 +199,10 @@ def receive_file(cid, path, data):
          confirm_kb(("fput", path, data), f"fd:{rk(parent(path))}"))
 
 
-@action("fput", pin=True)
+@action("fput", pin=True, slow=True)
 def file_put(ctx, path, data):
     ctx.show("⏳ Сохраняю…")
-    rc, out, err = run_raw(["put", path], 120, data)
+    rc, out, err = run_raw(["put", path, str(len(data))], 120, data)
     log.info("файл записан %s rc=%s", path, rc)
     ctx.show(f"{'✅' if rc == 0 else '❌'} {esc((out.decode('utf-8', 'replace') + err).strip())}",
              [[("📄 К файлу", f"ff:{rk(path)}"), ("📁 Папка", f"fd:{rk(parent(path))}")]])

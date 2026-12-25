@@ -67,7 +67,7 @@ def security(ctx):
     ctx.show(audit_text(), SEC_ROWS)
 
 
-@route("sec:fresh")
+@route("sec:fresh", slow=True)
 def recheck(ctx):
     ctx.show("⏳ Проверяю…")
     ctx.show(audit_text(fresh=True), SEC_ROWS)
@@ -106,4 +106,7 @@ def c_unban(m):
         send(m.chat.id, "Использование: <code>/unban 1.2.3.4</code>")
         return
     rc, out = srvctl("unban", ip)
-    send(m.chat.id, f"{'✅' if rc == 0 else '❌'} {esc(ip)}: {esc(out) or 'готово'}")
+    if rc == 0 and out.strip() == "0":   # столько адресов разбанил fail2ban
+        send(m.chat.id, f"ℹ️ {esc(ip)} и не был забанен в fail2ban. Запрет мог поставить фаервол: 🧱 Фаервол.")
+        return
+    send(m.chat.id, f"{'✅' if rc == 0 else '❌'} {esc(ip)}: {'разбанен' if rc == 0 else esc(out)}")

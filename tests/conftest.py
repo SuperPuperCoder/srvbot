@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -32,15 +33,31 @@ if sys.platform == "win32":
     psutil.users = lambda: []
 
 
+def check_html(text):
+    """Настоящий Telegram отверг бы незакрытые и незнакомые теги."""
+    opened = []
+    for close, tag in re.findall(r"<(/?)([^<>]*)>", text):
+        assert tag in ("b", "code", "pre", "i"), f"тег {tag!r} в {text[:300]!r}"
+        if not close:
+            opened.append(tag)
+        else:
+            assert opened and opened.pop() == tag, text[:300]
+    assert not opened and "<" not in re.sub(r"</?[a-z]+>", "", text), text[:300]
+
+
 class FakeBot:
     """Запоминает отправленное и проверяет ограничения Telegram."""
 
     def __init__(self):
         self.sent = []
         self.files = {}
+        self.deleted = []
 
-    def _out(self, cid, text, markup):
-        assert text and len(text) <= 4096
+    def _out(self, cid, text, markup, html=True):
+        assert text.strip() and len(text) <= 4096
+        if html:
+            check_html(text)
+        assert not markup or sum(map(len, markup.keyboard)) <= 100
         for row in markup.keyboard if markup else []:
             for b in row:
                 assert 0 < len(b.callback_data.encode()) <= 64
@@ -48,8 +65,8 @@ class FakeBot:
         self.sent.append((text, markup))
         return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=cid, type="private"), message_id=len(self.sent))
 
-    def send_message(self, cid, text, reply_markup=None, **_):
-        return self._out(cid, text, reply_markup)
+    def send_message(self, cid, text, reply_markup=None, parse_mode="HTML", **_):
+        return self._out(cid, text, reply_markup, parse_mode == "HTML")
 
     def edit_message_text(self, text, cid, mid, reply_markup=None, **_):
         return self._out(cid, text, reply_markup)
@@ -64,6 +81,8 @@ class FakeBot:
         return self.files[path]
 
     def __getattr__(self, name):
+        if name == "delete_message":
+            return lambda cid, mid: self.deleted.append(mid)
         if name in ("delete_message", "leave_chat", "answer_callback_query", "send_chat_action"):
             return lambda *a, **k: None
         raise AttributeError(name)
@@ -94,6 +113,7 @@ def bot(monkeypatch):
     auth.SESS.clear()
     auth._pending.clear()
     auth.STATE["pin"].clear()
+    router._running.clear()
     auth._denied.clear()
     return fake
 
@@ -148,9 +168,9 @@ class User:
         """Нажать кнопку последнего сообщения по части её текста."""
         return self.press(next(d for t, d in self.bot.buttons.items() if text in t))
 
-    def say(self, text):
+    def say(self, text, entities=None):
         """Проводит сообщение через настоящие обработчики telebot в порядке регистрации."""
-        self._deliver(self._msg(text=text, content_type="text"))
+        self._deliver(self._msg(text=text, content_type="text", entities=entities))
         return self.bot.last if self.bot.sent else ""
 
     def upload(self, name, data, size=None):
@@ -170,7 +190,7 @@ class User:
     def unlock(self):
         self.press("term")
         self.say(PIN)
-        auth.sess(self.uid)["term"] = False
+        auth.set_mode(self.uid)
 
 
 REAL_BOT = tg.bot

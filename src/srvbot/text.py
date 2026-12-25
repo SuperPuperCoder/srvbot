@@ -24,6 +24,15 @@ def visible(text):
                    for c in text)
 
 
+def lost_symbols(m):
+    """Telegram превращает `x`, **x**, __x__ и ||x|| в оформление, а сами символы убирает: команда стала бы другой.
+    Текст, целиком оформленный как код (так копируют команды), не искажён."""
+    size = len((m.text or "").encode("utf-16-le")) // 2
+    return any(e.type in ("bold", "italic", "strikethrough", "spoiler", "code", "pre", "text_link")
+               and not (e.type in ("code", "pre") and e.offset == 0 and e.length >= size)
+               for e in getattr(m, "entities", None) or [])
+
+
 def human(b, unit="Б"):
     for u in ("", "К", "М", "Г", "Т"):
         if abs(b) < 1024 or u == "Т":

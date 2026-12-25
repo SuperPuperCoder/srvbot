@@ -30,8 +30,15 @@ jobs:
       - run: python -m pyflakes src scripts tests
       - run: python -m pytest
 
+  system:   # настоящие ufw, systemd и runuser: в pytest они подменены
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo --preserve-env=CI bash tests/real_system.sh
+
   build:
-    needs: test
+    needs: [test, system]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

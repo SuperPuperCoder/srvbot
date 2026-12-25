@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 import time
 
@@ -18,9 +19,23 @@ _pending = {}
 
 
 def sess(uid):
-    return SESS.setdefault(uid, {"until": 0, "term": False, "cwd": "/root", "await_pin": None,
-                                 "busy": False, "await": None,
-                                 "ai": False, "ai_busy": False, "ai_hist": []})
+    return SESS.setdefault(uid, {"until": 0, "mode": None, "pin_asked": 0, "cwd": "/root", "busy": False,
+                                 "ai_busy": False, "ai_hist": []})
+
+
+# Куда попадёт следующее сообщение. Режим всегда один, поэтому команда не уйдёт в ИИ, а вопрос — в терминал:
+#   None                            никуда, бот покажет меню
+#   ("term",) и ("ai",)             терминал и чат с ИИ
+#   ("input", вид, данные, назад)   ответ на ask_input
+#   ("pin", кнопка, режим)          PIN; потом «нажать» кнопку (пусто — ничего) и вернуться в режим
+def mode(uid, kind=None):
+    """Текущий режим; с kind — только если он этого вида."""
+    m = sess(uid)["mode"]
+    return m if m and kind in (None, m[0]) else None
+
+
+def set_mode(uid, *new):
+    sess(uid)["mode"] = new or None
 
 
 def unlocked(uid):
@@ -28,13 +43,14 @@ def unlocked(uid):
     if s["until"] > time.time():
         s["until"] = time.time() + SESSION_TTL
         return True
-    s["term"] = False
+    if s["mode"] == ("term",):
+        s["mode"] = None
     return False
 
 
 def lock(uid):
-    s = sess(uid)
-    s["term"], s["until"] = False, 0
+    set_mode(uid)
+    sess(uid)["until"] = 0
 
 
 def allowed(user, chat):
@@ -74,6 +90,13 @@ def pin_accepted(uid):
         save_state()
 
 
+def like_pin(uid, text):
+    """Похоже ли сообщение на PIN, отправленный мимо запроса. Сам PIN не сверяем: иначе его можно было бы подбирать."""
+    if mode(uid, "input") or not re.fullmatch(r"\S{6,64}", text):
+        return False
+    return text.isdigit() or (sess(uid)["until"] < time.time() < sess(uid)["pin_asked"] + 300 and not text.startswith("/"))
+
+
 def pin_ok(pin):
     try:
         algo, salt, h = PIN_HASH.split(":")
@@ -92,12 +115,13 @@ def require_unlock(msg, uid, then):
         show(msg, "🔒 PIN не настроен. Запусти <code>bash inst.sh</code> ещё раз — он предложит задать PIN.",
              kb([[BACK]]))
         return False
-    s = sess(uid)
     if wait := pin_blocked(uid):
         show(msg, f"⛔ Слишком много неверных PIN. Попробуй через {int(wait // 60) + 1} мин.",
              kb([[BACK]]))
         return False
-    s["await_pin"] = then
+    before = mode(uid)
+    set_mode(uid, "pin", then, before[2] if before and before[0] == "pin" else before)
+    sess(uid)["pin_asked"] = time.time()
     show(msg, "🔒 <b>Нужен PIN</b>\nОтправь PIN сообщением — я сразу его удалю.\n"
               "Доступ откроется на 15 минут (продлевается при действиях).", kb([[("❌ Отмена", "pin:cancel")]]))
     return False

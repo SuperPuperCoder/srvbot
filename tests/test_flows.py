@@ -1,5 +1,6 @@
 """Сценарии целиком: нажатия и сообщения проходят тот же путь, что и в жизни."""
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,9 +58,10 @@ def test_pin_opens_original_screen_and_blocks_after_three_errors(user, calls, mo
     assert "Нужен PIN" in user.press("files")
     assert "/root" in user.say(PIN) and any("a.txt" in b for b in user.bot.buttons)
     user.press("term:off")
-    for _ in range(3):
-        user.press("term")
+    user.press("term")
+    for _ in range(3):   # подряд, без новых нажатий: второй PIN не должен уйти в терминал или ИИ
         user.say("000000")
+    assert len(user.bot.deleted) == 4
     assert "Трижды" in user.bot.last
     assert "Слишком много" in user.press("term")
     # перезапуск бота: сессии пропали, блокировка прочитана с диска
@@ -123,7 +125,7 @@ def test_file_upload(user, calls):
     assert "20 МБ" in user.upload("big", b"x", size=30_000_000)
     assert "/opt/evil.sh" in user.upload("../../etc/evil.sh", b"data")
     user.click("Да")
-    assert ("put", "/opt/evil.sh", b"data") in calls
+    assert ("put", "/opt/evil.sh", "4", b"data") in calls
 
 
 def test_edit_keeps_whitespace(user, calls):
@@ -131,7 +133,7 @@ def test_edit_keeps_whitespace(user, calls):
     user.press("fe:" + rk("/a.yml"))
     user.say("  key: 1")
     user.click("Да")
-    assert ("put", "/a.yml", b"  key: 1\n") in calls
+    assert ("put", "/a.yml", "9", b"  key: 1\n") in calls
 
 
 def test_deploy_flow(user, calls, monkeypatch):
@@ -173,6 +175,156 @@ def test_danger_check_is_fast():
     for s in ("rm ", "rm -", "find ", "mv /", "chmod -", "dd ", " -", "xargs "):
         terminal.DANGER.search(s * (8000 // len(s)))
     assert time.monotonic() - t < 10
+
+
+MENU = ["menu", "st", "fw", "sv", "upd", "pin:cancel"]
+
+
+@pytest.fixture
+def executed(calls, monkeypatch):
+    """Команды, которые дошли до запуска."""
+    done = []
+    monkeypatch.setattr(terminal, "run_cmd", lambda cid, uid, cmd, confirmed=False: done.append(cmd))
+    return done
+
+
+@pytest.mark.parametrize("leave", MENU + ["/menu", "/status", "/exit"])
+def test_leaving_terminal_closes_it(user, executed, leave):
+    user.unlock()
+    user.press("term")
+    user.say("id")
+    (user.say if leave[0] == "/" else user.press)(leave)
+    user.say("reboot")
+    assert executed == ["id"] and auth.mode(ADMIN) is None
+
+
+def test_quick_buttons_stay_in_terminal(user, executed):
+    user.unlock()
+    user.press("term")
+    user.press("tq:uptime")
+    user.say("id")
+    assert executed == ["uptime", "id"]
+
+
+def test_cancelled_danger_returns_to_terminal(user, calls):
+    user.unlock()
+    user.press("term")
+    user.say("rm -rf /x")
+    assert "Терминал" in user.click("Отмена") and auth.mode(ADMIN, "term")
+
+
+def test_only_one_mode_at_a_time(user, executed, monkeypatch):
+    asked = []
+    monkeypatch.setattr("srvbot.routes.messages.ask_ai", lambda cid, uid, q: asked.append(q))
+    user.unlock()
+    user.press("term")
+    user.press("ai")
+    user.say("вопрос")
+    user.press("fw:ban")
+    assert "заблокировать" in user.say("1.2.3.4").lower()
+    user.say("после ввода")
+    assert asked == ["вопрос"] and executed == []
+
+
+def test_pin_returns_to_ai_chat(user, calls):
+    user.press("ai")
+    user.press("ai:ok:x")
+    assert auth.mode(ADMIN, "pin")
+    user.say(PIN)
+    assert auth.mode(ADMIN, "ai")
+
+
+@pytest.mark.parametrize("where", [None, "ai"])
+def test_stray_pin_is_deleted_and_goes_nowhere(user, monkeypatch, where):
+    asked = []
+    monkeypatch.setattr("srvbot.routes.messages.ask_ai", lambda cid, uid, q: asked.append(q))
+    user.press("term")
+    user.press(where or "menu")
+    assert "похоже на PIN" in user.say(PIN)
+    assert "похоже на PIN" in user.say("Qwerty!9")   # PIN бывает и не из цифр, после запроса ждём и такой
+    assert len(user.bot.deleted) == 2 and asked == [] and auth.STATE["pin"] == {}
+    user.say("как дела на сервере")
+    assert len(user.bot.deleted) == 2
+
+
+def test_undeleted_pin_is_reported(user, monkeypatch):
+    def broken(*a):
+        raise RuntimeError("нет прав")
+    monkeypatch.setattr(user.bot, "delete_message", broken, raising=False)
+    user.press("term")
+    user.say(PIN)
+    assert any("Удали его сам" in t for t, _ in user.bot.sent)
+
+
+def test_file_is_awaited_after_pin(user, calls):
+    user.unlock()
+    user.press("fu:" + rk("/opt"))
+    auth.sess(ADMIN)["until"] = 0
+    assert "Нужен PIN" in user.upload("a.txt", b"x")
+    assert "повтори" in user.say(PIN)
+    assert "/opt/a.txt" in user.upload("a.txt", b"x")
+
+
+def ent(kind, offset, length):
+    return SimpleNamespace(type=kind, offset=offset, length=length)
+
+
+def test_command_changed_by_telegram_is_not_run(user, executed):
+    user.unlock()
+    user.press("term")
+    assert "оформление" in user.say("a  b  c", [ent("spoiler", 2, 1)])      # было: a || b || c
+    assert "оформление" in user.say("echo date", [ent("code", 5, 4)])       # было: echo `date`
+    user.say("echo 📁", [ent("pre", 0, 7)])                                 # вставлено целиком моноширинным
+    assert executed == ["echo 📁"]
+    user.say("x" * 4096)
+    user.say("хвост")
+    assert executed == ["echo 📁"]
+
+
+def test_long_or_changed_file_text_is_refused(user, calls):
+    user.unlock()
+    user.press("fe:" + rk("/a.py"))
+    assert "документом" in user.say("def init(): pass", [ent("italic", 4, 4)])
+    assert "документом" in user.say("x" * 4096)
+    user.say("вторая часть")
+    assert not any("Заменить содержимое" in t for t, _ in user.bot.sent)
+
+
+def test_slow_actions_do_not_block_buttons(user, calls, monkeypatch):
+    """Долгое действие идёт в фоне, повторные нажатия второй раз его не запускают."""
+    later = []
+    monkeypatch.setattr(router, "bg", lambda fn, *a: later.append(fn))
+    for _ in range(8):
+        user.press("upd:check")
+    assert len(later) == 1 and calls == []
+    user.press("cl:apt")
+    user.click("Да")
+    user.press("cl:apt")
+    assert "уже выполняется" in user.click("Да") and len(later) == 2
+    for fn in later:
+        fn()
+    assert ("aptcheck",) in calls and ("clean", "apt") in calls and not router._running
+    assert {k for k, r in router.ROUTES.items() if r.slow} == {"maint", "dock:stats", "dock:df", "dc", "dl", "sec:fresh", "upd:check"}
+
+
+def test_error_in_slow_action_is_shown(user, calls, monkeypatch):
+    monkeypatch.setattr("srvbot.routes.updates.srvctl", lambda *a, **k: 1 / 0)
+    assert "Ошибка" in user.press("upd:check") and not router._running
+
+
+def test_answers_do_not_promise_too_much(user, calls):
+    calls.reply["ufwlist"] = (1, "sudo: a password is required")
+    assert "неизвестно" in user.press("fw")
+    calls.reply["aptcheck"] = (100, "Err:1 archive")
+    user.press("upd:check")
+    assert any("скачать не удалось" in t for t, _ in user.bot.sent)
+    calls.reply["unban"] = (0, "0")
+    assert "не был забанен" in user.say("/unban 1.2.3.4")
+    user.unlock()
+    calls.reply["ufwadd"] = (4, "Rule added\nправило сохранено, но фаервол ВЫКЛЮЧЕН")
+    user.press("fw:deny")
+    user.say("80")
+    assert user.click("Да").startswith("⚠️ правило сохранено")
 
 
 def test_terminal(user, calls, monkeypatch):

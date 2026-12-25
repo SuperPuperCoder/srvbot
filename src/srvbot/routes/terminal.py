@@ -5,11 +5,11 @@ import re
 import threading
 import time
 
-from ..auth import confirm_kb, lock, require_unlock, sess, unlocked
+from ..auth import confirm_kb, lock, require_unlock, sess, set_mode, unlocked
 from ..config import EXEC_TIMEOUT
 from ..router import action, command, route
 from ..shell import srvctl
-from ..text import ANSI, esc, pre
+from ..text import ANSI, esc, lost_symbols, pre
 from ..tg import BACK, error_text, kb, safe, send, send_file, show
 from ..validators import command_ok
 from .menu import main_kb
@@ -38,12 +38,30 @@ def term_kb():
 
 def term_on(msg, uid):
     s = sess(uid)
-    s["term"] = True
+    set_mode(uid, "term")
     show(msg, f"💻 <b>Терминал</b> (root) · папка <code>{esc(s['cwd'])}</code>\n"
               f"Каждое твоё сообщение — команда. <code>cd</code> запоминается.\n"
               f"Таймаут команды {EXEC_TIMEOUT} с, интерактивные программы (nano, top без -b) не работают.\n"
               "Пароли в команде не пиши: они останутся в чате, а программа может показать их в списке процессов.\n"
+              "Любая кнопка или команда другого раздела закрывает терминал.\n"
               f"/exit — выйти, /lock — выйти и закрыть доступ.", term_kb())
+
+
+LONG = 4000   # длиннее Telegram режет сам, и каждый кусок выполнился бы отдельной командой
+
+
+def run_message(m, cmd):
+    """Команда из сообщения. Искажённую по дороге не выполняем."""
+    if len(cmd) >= LONG:
+        set_mode(m.from_user.id)
+        send(m.chat.id, "⚠️ Слишком длинно: Telegram делит такой текст на части, и они выполнились бы по отдельности. "
+                        "Ничего не запустил и вышел из терминала. Пришли скрипт файлом через 📁 Файлы.", main_kb())
+    elif lost_symbols(m):
+        send(m.chat.id, "⚠️ Telegram превратил часть команды в оформление и убрал символы (<code>`</code>, <code>**</code>, "
+                        "<code>__</code> или <code>||</code>). Ничего не запустил.\n"
+                        "Выдели команду целиком, выбери «Моноширинный» и отправь снова.")
+    else:
+        run_cmd(m.chat.id, m.from_user.id, cmd)
 
 
 def run_cmd(cid, uid, cmd, confirmed=False):
@@ -58,7 +76,7 @@ def run_cmd(cid, uid, cmd, confirmed=False):
         return
     if not confirmed and DANGER.search(cmd):
         send(cid, f"⚠️ <b>Опасная команда</b>\n<code>{esc(cmd[:500])}</code>\nТочно выполнить?",
-                         confirm_kb(("exec", cmd)))
+                         confirm_kb(("exec", cmd), "term"))
         return
     if s["busy"]:
         send(cid, "⏳ Предыдущая команда ещё выполняется.")
@@ -103,7 +121,6 @@ def _exec_worker(m, uid, cmd):
 
 @route("term", pin=True)
 def terminal(ctx):
-    sess(ctx.uid)["ai"] = False
     term_on(ctx.msg, ctx.uid)
 
 
@@ -113,21 +130,21 @@ def terminal_off(ctx):
     ctx.show("🔒 Терминал закрыт, доступ заблокирован.", main_kb())
 
 
-@route("tq", str, pin=True, pin_then="term")
+@route("tq", str, pin=True, pin_then="term", keep=True)
 def quick(ctx, cmd):
     run_cmd(ctx.cid, ctx.uid, cmd)
 
 
-@action("exec", pin=True)
+@action("exec", pin=True, keep=True)
 def do_exec(ctx, cmd):
     ctx.show("▶️ Выполняю…")
     run_cmd(ctx.cid, ctx.uid, cmd, confirmed=True)
 
 
-@command("sh")
+@command("sh", keep=True)
 def c_sh(m):
     uid = m.from_user.id
     if unlocked(uid):
-        run_cmd(m.chat.id, uid, (m.text or "").partition(" ")[2])
+        run_message(m, (m.text or "").partition(" ")[2])
     else:
         require_unlock(send(m.chat.id, "🔒"), uid, "term")

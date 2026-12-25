@@ -66,7 +66,7 @@ def docker(ctx):
     dock_screen(ctx.msg)
 
 
-@route("dock:stats")
+@route("dock:stats", slow=True)
 def stats(ctx):
     _, out = srvctl("dstats", timeout=30)
     rows = [x.split("\t") for x in out.splitlines() if x.count("\t") >= 5]
@@ -74,7 +74,7 @@ def stats(ctx):
     ctx.show("📊 <b>Нагрузка контейнеров</b>\n" + text, [[("🔄", ctx.data), ("⬅️ Docker", "dock")]])
 
 
-@route("dock:df")
+@route("dock:df", slow=True)
 def disk(ctx):
     ctx.show("💾 <b>Docker: место</b>\n" + pre(srvctl("ddf", timeout=60)[1]), DOCK_BACK)
 
@@ -85,12 +85,12 @@ def ask_prune(ctx):
              confirm_kb(("dprune",), "dock"))
 
 
-@route("dc", CONTAINER)
+@route("dc", CONTAINER, slow=True)
 def container(ctx, name):
     dock_detail(ctx.msg, name)
 
 
-@route("dl", CONTAINER)
+@route("dl", CONTAINER, slow=True)
 def container_log(ctx, name):
     _, out = srvctl("dlogs", name, timeout=30)
     send(ctx.cid, f"📜 <b>{esc(name)}</b>\n" + pre(ANSI.sub("", out) or "пусто"))
@@ -101,7 +101,7 @@ def ask_action(ctx, act, name):
     ctx.show(f"Точно {DACT_RU[act]} контейнер <b>{esc(name)}</b>?", confirm_kb(("dact", act, name), f"dc:{rk(name)}"))
 
 
-@action("dact", pin=True)
+@action("dact", pin=True, slow=True)
 def do_action(ctx, act, name):
     ctx.show(f"⏳ {DACT_RU[act].capitalize()} {esc(name)}…")
     rc, out = srvctl("dact", act, name, timeout=120)
@@ -109,7 +109,7 @@ def do_action(ctx, act, name):
     ctx.show(f"{'✅' if rc == 0 else '❌'} {esc(name)}: {esc(out[-500:])}", [[back, BACK]])
 
 
-@action("dprune", pin=True)
+@action("dprune", pin=True, slow=True)
 def do_prune(ctx):
     ctx.show("⏳ Удаляю мусор Docker…")
     rc, out = srvctl("dprune", timeout=600)

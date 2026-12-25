@@ -1,10 +1,12 @@
 """Предупреждения о ресурсах."""
+import time
 from types import SimpleNamespace as NS
 
 import psutil
 import pytest
 
-from srvbot.services import metrics, monitor
+from srvbot import tg
+from srvbot.services import metrics, monitor, ssh_log
 
 
 @pytest.fixture
@@ -44,3 +46,101 @@ def test_alert_for_every_disk(mounts, monkeypatch):
     mounts["/data"] = ("/dev/vdb", "ext4", 50)
     monitor.check_resources()
     assert len(sent) == 2 and sent[1].startswith("✅")
+
+
+@pytest.fixture
+def unit(monkeypatch):
+    """Служба app: unit(состояние, перезапусков) → что бот написал об этом."""
+    sent, prev = [], {}
+    monkeypatch.setattr(monitor, "notify", lambda text, kb=None: sent.append(text))
+    monkeypatch.setattr(monitor, "save_state", lambda: None)
+    monkeypatch.setattr(monitor, "WATCH", ["app"])
+    monkeypatch.setitem(monitor.STATE, "down", {})
+    monkeypatch.setitem(monitor.SET, "n_svc", True)
+
+    def check(state, restarts=0):
+        monkeypatch.setattr(monitor, "units_show", lambda _: {
+            "app": {"LoadState": "loaded", "ActiveState": state, "SubState": "x", "NRestarts": str(restarts)}})
+        sent.clear()
+        monitor.check_units(prev)
+        return "".join(t[0] for t in sent)
+    check.restart = prev.clear
+    return check
+
+
+def test_fall_after_failed_restarts_is_reported(unit):
+    """active → activating → failed: раньше о последнем шаге бот молчал."""
+    assert unit("active") == ""
+    assert unit("activating", 3) == "🟡"
+    assert unit("failed", 5) == "🔴"
+    assert unit("failed", 5) == ""
+    assert unit("activating") == "" and unit("active") == "🟢"
+
+
+def test_fall_while_bot_was_restarting_is_reported(unit):
+    unit("active")
+    unit.restart()
+    assert unit("inactive") == "🔴"
+    unit.restart()
+    assert unit("inactive") == ""   # второй раз о том же не пишем
+
+
+def test_first_look_at_services(unit):
+    assert unit("inactive") == ""   # выключенная служба — не авария
+    monitor.STATE["down"].clear()
+    assert unit("failed") == "🔴"
+
+
+def test_boot_check_does_not_lie(monkeypatch):
+    sent = []
+    monkeypatch.setattr(monitor, "notify", sent.append)
+    monkeypatch.setattr(monitor, "save_state", lambda: None)
+    monkeypatch.setattr(monitor, "MANAGED", ["app"])
+    monkeypatch.setattr(monitor, "units_show", lambda _: {})
+    monitor.after_boot_check()
+    assert "не удалось узнать" in sent[0]
+
+
+def test_first_update_is_reported(monkeypatch, tmp_path):
+    sent, state = [], {}
+    monkeypatch.setattr(monitor, "notify", lambda *a: sent.append(a))
+    monkeypatch.setattr(monitor, "STATE", state)
+    monkeypatch.setattr(monitor, "save_state", lambda: None)
+    monkeypatch.setattr(monitor.threading, "Thread", lambda **k: NS(start=lambda: None))
+    monkeypatch.setattr(monitor, "UPD_SUMMARY", str(tmp_path / "s"))
+    monitor.check_update_done()
+    (tmp_path / "s").write_text("итог", encoding="utf-8")
+    monitor.check_update_done()
+    monitor.check_update_done()
+    assert len(sent) == 1
+
+
+def test_undelivered_messages_are_sent_later(monkeypatch):
+    sent, online = [], []
+
+    def send(cid, text, markup=None):
+        if not online:
+            raise OSError("нет сети")
+        sent.append(text)
+    monkeypatch.setattr(tg, "send", send)
+    tg._undelivered.clear()
+    tg.notify("упала")
+    tg.notify("поднялась")
+    tg.resend_undelivered()
+    assert sent == []
+    online.append(1)
+    tg.resend_undelivered()
+    tg.resend_undelivered()
+    assert sorted(sent) == ["поднялась", "упала"]
+
+
+def test_bruteforce_does_not_hide_logins(monkeypatch):
+    monkeypatch.setattr(ssh_log, "SSH_BAD", {})
+    ssh_log.SSH_OK.clear()
+    now = time.time()
+    lines = [f"{now - 7200} Accepted publickey for root from 9.9.9.9 port 1 ssh2", f"{now - 90000} Failed password from 8.8.8.8 port 1"]
+    lines += [f"{now - 60} Failed password for root from 10.{n % 3}.{n // 250 % 250}.{n % 250} port 1 ssh2" for n in range(30000)]
+    ssh_log.parse_ssh("\n".join(lines))
+    ok, bad = ssh_log.ssh_stats()
+    assert [e[3] for e in ok] == ["9.9.9.9"] and sum(bad.values()) == 30000 and "8.8.8.8" not in bad
+    assert len(bad) <= ssh_log.MAX_IPS + 1

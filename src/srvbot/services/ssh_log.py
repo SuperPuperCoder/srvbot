@@ -11,10 +11,26 @@ from ..text import esc
 from ..tg import notify
 
 SSH_TAGS = ["-t", "sshd", "-t", "sshd-session"]
-SSH_EV = deque(maxlen=20000)  # (ts, kind, user, ip); kind: ok | bad
+# Входы и подбор паролей раздельно: тысячи неудачных попыток не вытеснят настоящие входы
+SSH_OK = deque(maxlen=5000)   # (ts, "ok", user, ip)
+SLOT = 600                    # неудачные попытки считаем по 10 минут: память не растёт с их числом
+MAX_IPS = 2000                # разных адресов на отрезок, остальные — в общую строку
+OTHER = "другие адреса"
+SSH_BAD = {}                  # {номер отрезка: Counter(ip)}
 _ssh_lock = threading.Lock()
 RX_ACC = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port")
 RX_BAD_IP = (re.compile(r"from ([0-9a-fA-F:.]+) port"), re.compile(r"user (\S+) ([0-9a-fA-F:.]+) port"))
+
+
+def _add_bad(ts, ip):
+    slot = int(ts // SLOT)
+    with _ssh_lock:
+        if slot not in SSH_BAD:
+            SSH_BAD[slot] = Counter()
+            for old in [s for s in SSH_BAD if s < slot - 24 * 3600 // SLOT]:
+                del SSH_BAD[old]
+        ips = SSH_BAD[slot]
+        ips[ip if ip in ips or len(ips) < MAX_IPS else OTHER] += 1
 
 
 def parse_ssh(out, notify_new=False):
@@ -33,7 +49,7 @@ def parse_ssh(out, notify_new=False):
         if m:
             method, user, ip = m.groups()
             with _ssh_lock:
-                SSH_EV.append((ts, "ok", user, ip))
+                SSH_OK.append((ts, "ok", user, ip))
             if notify_new and SET["n_ssh"]:
                 notify(f"🔑 <b>Вход по SSH</b>\nПользователь: <code>{esc(user)}</code>\nIP: <code>{esc(ip)}</code>\n"
                        f"Способ: {esc(method)}\n🕒 {datetime.fromtimestamp(ts):%d.%m %H:%M:%S}")
@@ -41,8 +57,7 @@ def parse_ssh(out, notify_new=False):
         if any(k in msg for k in ("Failed", "Invalid user", "authenticating user", "invalid user")):
             mm = RX_BAD_IP[0].search(msg) or RX_BAD_IP[1].search(msg)
             if mm:
-                with _ssh_lock:
-                    SSH_EV.append((ts, "bad", "", mm.groups()[-1]))
+                _add_bad(ts, mm.groups()[-1])
     return cursor
 
 
@@ -67,7 +82,9 @@ def ssh_follow(cursor):
 def ssh_stats(hours=24):
     since = time.time() - hours * 3600
     with _ssh_lock:
-        ev = [e for e in SSH_EV if e[0] >= since]
-    ok = [e for e in ev if e[1] == "ok"]
-    bad = Counter(e[3] for e in ev if e[1] == "bad")
+        ok = [e for e in SSH_OK if e[0] >= since]
+        bad = Counter()
+        for slot, ips in SSH_BAD.items():
+            if slot > since // SLOT:
+                bad.update(ips)
     return ok, bad

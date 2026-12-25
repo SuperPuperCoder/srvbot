@@ -33,12 +33,14 @@ def updates(ctx):
                               [("📄 Итог прошлого", "updlast"), ("🗓 Расписание", "sch")], [BACK]])
 
 
-@route("upd:check")
+@route("upd:check", slow=True)
 def check(ctx):
     ctx.show("⏳ Обновляю список пакетов…")
-    srvctl("aptcheck", timeout=180)
+    rc, out = srvctl("aptcheck", timeout=180)
     APT.refresh()
     AUDIT.refresh()
+    if rc != 0:
+        send(ctx.cid, "⚠️ Список пакетов скачать не удалось, показываю старый:\n" + pre(out or "нет ответа", 800))
     updates(ctx)
 
 

@@ -10,7 +10,7 @@ import psutil
 from ..config import DISK_ALERT, MANAGED, MEM_ALERT, UPD_SUMMARY, WATCH
 from ..state import SET, STATE, save_state
 from ..text import esc, to_int
-from ..tg import bot, kb, notify, rk, safe
+from ..tg import bot, kb, notify, resend_undelivered, rk, safe
 from .caches import APT, AUDIT, reboot_needed, update_summary
 from .metrics import M, disks
 from .report import daily_report
@@ -25,10 +25,12 @@ def flag(key, bad, good, bad_msg, good_msg):
     on = alerts.get(key, False)
     if bad and not on:
         alerts[key] = True
+        save_state()
         if SET["n_res"]:
             notify("⚠️ " + bad_msg)
     elif good and on:
         alerts[key] = False
+        save_state()
         if SET["n_res"]:
             notify("✅ " + good_msg)
 
@@ -48,23 +50,29 @@ def check_resources():
 
 
 def check_units(prev):
+    """Сообщает о падениях. Упавшие службы помним на диске: падение, пока бот перезапускался, тоже не потеряется."""
     st = units_show(WATCH)
+    down = STATE["down"]
     for u in WATCH:
         i = st.get(u)
         if not i or i.get("LoadState") != "loaded":
             continue
         act, nr = i.get("ActiveState"), to_int(i.get("NRestarts"))
-        p = prev.get(u)
-        prev[u] = (act, nr)
-        if p is None or not SET["n_svc"]:
+        pnr, prev[u] = prev.get(u, nr), nr
+        # «activating» между падением и новой попыткой — ещё не работа и не остановка: ждём, чем кончится
+        now = {"active": False, "reloading": False, "failed": True, "inactive": True}.get(act)
+        was = down.get(u)
+        if now is not None and now != was:
+            down[u] = now
+            save_state()
+        if not SET["n_svc"]:
             continue
-        pact, pnr = p
         btn = [("📜 Лог", f"lg:{rk(u)}")]
         if u in MANAGED:
             btn.insert(0, ("🔁 Перезапустить", f"ask:svc:restart:{rk(u)}"))
-        if pact == "active" and act in ("failed", "inactive"):
+        if now and not was and (was is False or act == "failed"):
             notify(f"🔴 <b>{esc(u)}</b> остановилась ({esc(act)} / {esc(i.get('SubState', '?'))})", kb([btn]))
-        elif pact in ("failed", "inactive") and act == "active":
+        elif now is False and was:
             notify(f"🟢 <b>{esc(u)}</b> снова работает")
         elif nr > pnr:
             notify(f"🟡 <b>{esc(u)}</b> упала и перезапустилась сама (раз: {nr})", kb([btn]))
@@ -74,6 +82,9 @@ def check_update_done():
     try:
         mt = os.path.getmtime(UPD_SUMMARY)
     except OSError:
+        if "upd_mtime" not in STATE:   # обновлений ещё не было — об итоге самого первого тоже сообщим
+            STATE["upd_mtime"] = 0
+            save_state()
         return
     last = STATE.get("upd_mtime")
     if last is not None and mt <= last:
@@ -103,7 +114,15 @@ def check_daily():
 
 
 def after_boot_check():
+    if not MANAGED:
+        return
     st = units_show(MANAGED)
+    if not st:
+        notify("⚠️ После загрузки не удалось узнать состояние служб: systemctl не ответил")
+        return
+    for u, i in st.items():   # про эти службы сообщаем здесь, check_units не должен повторять
+        STATE["down"][u] = i.get("ActiveState") in ("failed", "inactive")
+    save_state()
     down = [f"{ICON.get(i.get('ActiveState'), '⚪')} {u} — {i.get('ActiveState')}" for u, i in st.items()
             if i.get("LoadState") == "loaded" and i.get("ActiveState") != "active"]
     notify("⚠️ <b>После загрузки не работают:</b>\n" + esc("\n".join(down)) if down
@@ -120,7 +139,9 @@ def monitor():
     boot_pending = time.time() - psutil.boot_time() < 600
     started = time.time()
     while True:
-        for fn in (lambda: check_units(prev), check_resources, check_update_done, check_daily):
+        # сразу после загрузки службы ещё поднимаются: их проверит after_boot_check
+        units = (lambda: None) if boot_pending else (lambda: check_units(prev))
+        for fn in (resend_undelivered, units, check_resources, check_update_done, check_daily):
             try:
                 fn()
             except Exception:  # noqa: BLE001

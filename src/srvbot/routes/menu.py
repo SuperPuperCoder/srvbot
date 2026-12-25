@@ -1,5 +1,5 @@
 """Главное меню."""
-from ..auth import lock, sess, unlocked
+from ..auth import lock, unlocked
 from ..config import HOST
 from ..router import command, route
 from ..services import ai
@@ -31,22 +31,16 @@ def menu(ctx):
 
 @route("pin:cancel")
 def pin_cancel(ctx):
-    sess(ctx.uid)["await_pin"] = None
     menu(ctx)
 
 
 @command("start", "menu", "help")
 def c_menu(m):
-    s = sess(m.from_user.id)
-    s["term"] = s["ai"] = False
-    s["await"] = s["await_pin"] = None
     send(m.chat.id, menu_text(m.from_user.id), main_kb())
 
 
 @command("exit")
 def c_exit(m):
-    s = sess(m.from_user.id)
-    s["term"] = s["ai"] = False
     send(m.chat.id, "Вышел из терминала и чата с ИИ. Если вводился PIN, доступ ещё открыт (/lock — закрыть).",
          main_kb())
 

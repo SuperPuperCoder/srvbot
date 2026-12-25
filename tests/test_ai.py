@@ -59,7 +59,7 @@ def test_chat(user, api):
     user.press("ai:new")
     assert s["ai_hist"] == []
     user.say("/exit")
-    assert not s["ai"]
+    assert not s["mode"]
 
 
 def test_not_configured(user, monkeypatch):

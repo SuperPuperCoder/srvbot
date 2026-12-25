@@ -33,13 +33,48 @@ systemd-run() {   # опции — в args, саму программу запу
 }
 systemctl() {
   case $1 in
-    stop) [ ! -f "$TOP/live" ] || { cat "$TOP/live" >> "$TOP/bot/app.db"; rm "$TOP/live"; } ;;   # запись в последний момент
-    is-active) ! grep -q BROKEN "$TOP/bot/main.py" ;;
+    stop) [ -f "$TOP/stubborn" ] || touch "$TOP/stopped"
+          [ ! -f "$TOP/live" ] || { cat "$TOP/live" >> "$TOP/bot/app.db"; rm "$TOP/live"; } ;;   # запись в последний момент
+    start) rm -f "$TOP/stopped" ;;
+    show) if grep -q LOOP "$TOP/bot/main.py"; then echo x >> "$TOP/loops"; wc -l < "$TOP/loops"; else echo 0; fi ;;
+    is-active) [ $# = 2 ] && cat "$TOP/state" 2>/dev/null
+               [ ! -f "$TOP/stopped" ] && ! grep -qs BROKEN "$TOP/bot/main.py" ;;
   esac
 }
 journalctl() { :; }
 sshd() { echo "port 2222"; }
-ufw() { if [ "$1" = status ]; then cat "$TOP/rules"; else echo "UFW $*"; fi; }
+docker() { cat "$TOP/docker" 2>/dev/null; }
+# Модель ufw: правила v4 идут перед v6, новое — в конец (prepend — в начало), такое же с другим действием меняется на месте
+ufw() {
+  local r="$TOP/rules" act where=end to="" from="" proto="" x f
+  if [ "$1" = status ]; then
+    if [ -f "$TOP/off" ]; then echo "Status: inactive"; return; fi
+    echo "Status: active"; [ "${2:-}" != numbered ] || awk 'NF {printf "[%2d] %s\n", ++n, $0}' "$r"; return
+  fi
+  [ "$1" = --force ] && shift
+  [ "$1" = delete ] && { where=del; shift; }
+  [ "$1" = prepend ] && { where=top; shift; }
+  if [[ $1 =~ ^[0-9]+$ ]]; then sed -i "$1d" "$r"; echo "Rule deleted"; return; fi
+  act=${1^^}; shift
+  while [ $# -gt 0 ]; do
+    case $1 in proto) proto=/$2 ;; from) from=$2 ;; port) to=$2 ;; esac; shift 2
+  done
+  [ -n "$to" ] && to=$to$proto || to=Anywhere
+  for f in "" " (v6)"; do
+    [ -n "$f" ] && [ "$from" != any ] && continue
+    x=${from%/32}; [ "$from" = any ] && x=Anywhere$f
+    if [ $where = del ]; then grep -vxF "$to$f  $act IN  $x" "$r" > "$r.n"
+    elif [ $where = top ]; then
+      if [ -z "$f" ]; then { echo "$to  $act IN  $x"; cat "$r"; } > "$r.n"
+      else { grep -v '(v6)' "$r"; echo "$to$f  $act IN  $x"; grep '(v6)' "$r"; } > "$r.n"; fi
+    elif grep -qE "^${to//\//\\/}${f:+ \(v6\)}  [A-Z]+ IN  ${x//[()]/.}$" "$r"; then
+      sed -E "s#^($to${f:+ \(v6\)})  [A-Z]+ IN  (${x//[()]/.})\$#\1  $act IN  \2#" "$r" > "$r.n"
+    elif [ -z "$f" ]; then { grep -v '(v6)' "$r"; echo "$to  $act IN  $x"; grep '(v6)' "$r"; } > "$r.n"
+    else { cat "$r"; echo "$to$f  $act IN  $x"; } > "$r.n"; fi
+    mv "$r.n" "$r"
+  done
+  echo "Rule added"
+}
 python3() {
   local a=() x
   for x in "$@"; do
@@ -170,10 +205,10 @@ def test_rm_still_protects_system_paths(box, path):
 
 
 def test_put_writes_through_link(link):
-    assert "avail/site" in link('s put "$TOP/enabled/site"', "новое\n".encode())
+    assert "avail/site" in link('s put "$TOP/enabled/site" 11', "новое\n".encode())
     assert link("cat avail/site; [ -L enabled/site ] && echo ссылка; ls enabled; cat avail/site.bak-*") == "новое\nссылка\nsite\nold\n"
     link("ln -s /no/such/file enabled/dead")
-    assert "несуществующий" in link('s put "$TOP/enabled/dead"', b"x")
+    assert "несуществующий" in link('s put "$TOP/enabled/dead" 1', b"x")
 
 
 @pytest.mark.parametrize("args, ok", [
@@ -184,8 +219,97 @@ def test_put_writes_through_link(link):
     ("_ufwdel 1", False), ("_ufwdel 2", True)])
 def test_firewall_cannot_lock_out_ssh(box, args, ok):
     """SSH здесь на порту 2222, а не на 22."""
-    put(box.dir, {"rules": "[ 1] 2222/tcp    ALLOW IN    Anywhere\n[ 2] 9000/tcp    ALLOW IN    Anywhere\n"})
-    assert ("UFW " in (out := box("s " + args))) is ok, out
+    before = "2222/tcp    ALLOW IN    Anywhere\n9000/tcp    ALLOW IN    Anywhere\n"
+    put(box.dir, {"rules": before})
+    out = box("s " + args)
+    assert (get(box.dir, "rules") != before) is ok, out
+
+
+OPEN = "22/tcp  ALLOW IN  Anywhere\n80/tcp  ALLOW IN  Anywhere\n8000:9000/tcp  ALLOW IN  Anywhere\n80/tcp (v6)  ALLOW IN  Anywhere (v6)\n"
+
+
+def rules(box):
+    return [" ".join(x.split()) for x in get(box.dir, "rules").splitlines()]
+
+
+def test_closed_port_is_really_closed(box):
+    """Запрет в конце списка не действует: раньше срабатывает старое разрешение."""
+    put(box.dir, {"rules": OPEN})
+    assert "порт 80 закрыт для всех" in box("s _ufwadd deny any 80")
+    assert rules(box)[0] == "80 DENY IN Anywhere" and rules(box).index("80 (v6) DENY IN Anywhere (v6)") < rules(box).index(
+        "80/tcp (v6) ALLOW IN Anywhere (v6)")
+    box("s _ufwadd deny any 80")
+    assert rules(box).count("80 DENY IN Anywhere") == 1
+
+
+def test_open_port_behind_a_ban_is_not_called_open(box):
+    put(box.dir, {"rules": OPEN})
+    box("s _ufwadd deny any 443")
+    out = box("s _ufwadd allow tcp 443; echo code=$?")
+    assert "раньше срабатывает запрет № 1" in out and "code=4" in out
+    assert "порт 443 открыт для 5.5.5.5" in box("s _ufwadd allow tcp 443 5.5.5.5") and rules(box)[0].endswith("5.5.5.5")
+    assert "порт 7000 открыт для всех" in box("s _ufwadd allow tcp 7000")
+
+
+def test_restrict_beats_ranges_and_old_permissions(box):
+    put(box.dir, {"rules": OPEN})
+    assert "только для 1.2.3.4" in box("s _ufwrestrict 8443 1.2.3.4")
+    assert rules(box)[:2] == ["8443 ALLOW IN 1.2.3.4", "8443 DENY IN Anywhere"]
+    box("s _ufwrestrict 8443 5.6.7.8")
+    assert rules(box)[:2] == ["8443 ALLOW IN 5.6.7.8", "8443 DENY IN Anywhere"]
+
+
+def test_firewall_says_when_rule_has_no_effect(box):
+    put(box.dir, {"rules": OPEN, "docker": "0.0.0.0:80->80/tcp, 127.0.0.1:81->81/tcp\n0.0.0.0:9100-9110->1-11/tcp\n"})
+    for port, bypass in (("80", True), ("81", False), ("9105", True), ("9111", False)):
+        out = box(f"s _ufwadd deny tcp {port}; echo code=$?")
+        assert ("Docker" in out and "code=4" in out) is bypass, out
+    put(box.dir, {"off": ""})
+    out = box("s _ufwban 1.2.3.4; echo code=$?")
+    assert "ВЫКЛЮЧЕН" in out and "code=4" in out
+
+
+def test_deleting_half_of_a_rule_is_reported(box):
+    put(box.dir, {"rules": OPEN})
+    assert "осталось для IPv6, номер 3" in box("s _ufwdel 2")
+    assert "правило удалено" in box("s _ufwdel 3")
+
+
+@pytest.mark.parametrize("act, state, code", [("start", "active", 0), ("restart", "failed", 1), ("start", "activating", 1),
+                                              ("stop", "active", 1), ("stop", "inactive", 0), ("start", "inactive", 0)])
+def test_service_result_is_checked(box, act, state, code):
+    put(box.dir, {"state": state + "\n"})
+    assert f"code={code}" in box(f"s svcany {act} nginx; echo code=$?")
+
+
+def test_bot_that_restarts_in_a_loop_is_not_working(box):
+    put(box.dir / "bot", {"main.py": "v1"})
+    out = deploy(box, "main.py=LOOP")
+    assert "RESULT rolledback" in out and get(box.dir / "bot", "main.py") == "v1", out
+
+
+def test_failed_deploy_removes_new_files(box):
+    bot = box.dir / "bot"
+    put(bot, {"main.py": "v1", "utils.py": "u1"})
+    out = deploy(box, "main.py=BROKEN", "utils/__init__.py=новый пакет перекрыл бы utils.py", "utils/a/b.py=x", "new.db=данные")
+    assert "RESULT rolledback" in out and not (bot / "utils").exists() and get(bot, "utils.py") == "u1", out
+    assert get(bot, "new.db") == "данные"
+
+
+def test_running_bot_is_not_overwritten(box):
+    put(box.dir / "bot", {"main.py": "v1"})
+    put(box.dir, {"stubborn": ""})
+    out = deploy(box, "main.py=v2")
+    assert "не остановилась" in out and "RESULT fail" in out and get(box.dir / "bot", "main.py") == "v1"
+
+
+def test_incomplete_upload_does_not_replace_file(box):
+    put(box.dir, {"a.txt": "старое"})
+    out = box('s _put "$TOP/a.txt" 10; echo code=$?', b"12345")
+    assert "не полностью" in out and "code=1" in out and get(box.dir, "a.txt") == "старое"
+    assert not list(box.dir.glob(".srvbot-upload*"))
+    assert "5 байт" in box('s _put "$TOP/a.txt" 5', b"12345") and get(box.dir, "a.txt") == "12345"
+    assert "размер" in box('s _put "$TOP/a.txt"', b"1")
 
 
 def test_unit_name_cannot_be_an_option(box):

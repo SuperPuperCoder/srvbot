@@ -122,11 +122,11 @@ def do_service(ctx, sub, act, unit):
     ctx.show(f"{'✅' if rc == 0 else '❌'} <b>{esc(unit)}</b>: {esc(last)}", [[("⬅️ К службе", f"su:{rk(unit)}"), BACK]])
 
 
-@action("svc")
+@action("svc", slow=True)
 def do_managed(ctx, act, unit):
     do_service(ctx, "svc", act, unit)
 
 
-@action("svca", pin=True)
+@action("svca", pin=True, slow=True)
 def do_any(ctx, act, unit):
     do_service(ctx, "svcany", act, unit)

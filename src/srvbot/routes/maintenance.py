@@ -43,7 +43,7 @@ def maint_screen(msg):
     show(msg, "🧹 <b>Очистка и обслуживание</b>\n\n" + "\n".join(lines), kb(rows))
 
 
-@route("maint")
+@route("maint", slow=True)
 def maintenance(ctx):
     maint_screen(ctx.msg)
 
@@ -54,7 +54,7 @@ def ask_clean(ctx, what):
     ctx.show(f"{title}\n{why}.\n\nЗапустить очистку?", confirm_kb(("clean", what), "maint"))
 
 
-@action("clean")
+@action("clean", slow=True)
 def do_clean(ctx, what):
     ctx.show(f"⏳ {CLEAN[what][0]}: чищу…")
     before = psutil.disk_usage("/").free

@@ -11,6 +11,7 @@ from ..text import esc
 from ..tg import BACK, bg, kb, send, show
 from ..validators import BadInput, integer, network, parse_rule_input, port_ok
 
+STATE_RU = {True: "включён ✅", False: "ВЫКЛЮЧЕН ⚠️, правила не действуют", None: "состояние неизвестно ❓"}
 FW_BACK = [[("🧱 Фаервол", "fw"), BACK]]
 
 
@@ -23,8 +24,8 @@ def fw_screen(msg):
     panel_open = PANEL_PORT and any(re.match(rf"^{PANEL_PORT}(/tcp)?\s.*ALLOW IN\s+Anywhere", r) for _, r in rules)
     tip = (f"\n\n⚠️ Веб-панель (порт {PANEL_PORT}) открыта всему интернету. "
            f"Кнопка «🔒 Только мой IP» закроет её для всех, кроме тебя.") if panel_open else ""
-    show(msg, f"🧱 <b>Фаервол ufw</b> — {'включён ✅' if active else 'ВЫКЛЮЧЕН ⚠️'}\n\n"
-              + esc("\n".join(lines) or "правил нет") + tip,
+    show(msg, f"🧱 <b>Фаервол ufw</b> — {STATE_RU[active]}\n\n"
+              + esc("\n".join(lines) or ("правил нет" if active is not None else "Правила прочитать не удалось.")) + tip,
          kb([[("➕ Открыть порт", "fw:allow"), ("🚫 Закрыть порт", "fw:deny")],
              [("🔒 Только мой IP", "fw:only"), ("⛔ Забанить IP", "fw:ban")],
              [("🗑 Удалить правило", "fw:del"), ("🔄", "fw")],
@@ -97,7 +98,7 @@ def only_input(m, text, _):
         raise BadInput("нужно: порт и IP через пробел")
     port, ip = str(port_ok(p[0])), network(p[1])
     send(m.chat.id, f"Оставить порт <b>{port}</b> открытым только для <b>{esc(ip)}</b>?\n"
-                    "Правила «для всех» на этот порт удалю. ⚠️ Если IP указан неверно — потеряешь доступ к этому порту "
+                    "Всем остальным порт закрою, в том числе адресам, которым ты открывал его раньше. ⚠️ Если IP указан неверно — потеряешь доступ к этому порту "
                     "(SSH и бот продолжат работать, правило можно удалить здесь же).",
          confirm_kb(("ufwrestrict", port, ip), "fw"))
 
@@ -112,7 +113,8 @@ def ban_input(m, text, _):
 
 def apply(ctx, *args):
     rc, out = srvctl(*args)
-    ctx.show(f"{'✅' if rc == 0 else '❌'} {esc(out.splitlines()[-1] if out else '')}", FW_BACK)
+    icon = {0: "✅", 4: "⚠️"}.get(rc, "❌")   # 4 — правило записано, но результата не даёт
+    ctx.show(f"{icon} {esc(out.splitlines()[-1] if out else 'нет ответа')}", FW_BACK)
     bg(AUDIT.refresh)
 
 

@@ -4,6 +4,7 @@ import logging
 import secrets
 import socket
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import telebot
@@ -57,7 +58,7 @@ def setup_network():
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML", num_threads=8)
 # Постоянные потоки вместо нового потока на каждое нажатие
 ANSWER_POOL = ThreadPoolExecutor(2, thread_name_prefix="answer")
-BG_POOL = ThreadPoolExecutor(4, thread_name_prefix="bg")
+BG_POOL = ThreadPoolExecutor(8, thread_name_prefix="bg")
 
 
 def safe(fn, *a):
@@ -136,12 +137,31 @@ def send(cid, text, markup=None):
         return bot.send_message(cid, plain(text), reply_markup=markup, disable_web_page_preview=True, parse_mode="")
 
 
+_undelivered = deque(maxlen=50)
+
+
 def notify(text, markup=None):
     for a in ADMINS:
-        try:
-            send(a, text, markup)
-        except Exception as e:  # noqa: BLE001
-            log.warning("не удалось отправить %s: %s", a, redact(str(e)))
+        _notify_one(a, text, markup)
+
+
+def _notify_one(admin, text, markup):
+    try:
+        send(admin, text, markup)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("не удалось отправить %s: %s", admin, redact(str(e)))
+        # отказ самого Telegram (бот заблокирован) повторять незачем, а обрыв связи и перегрузка пройдут
+        if not isinstance(e, ApiTelegramException) or e.error_code == 429 or e.error_code >= 500:
+            _undelivered.append((admin, text, markup))
+        return False
+
+
+def resend_undelivered():
+    """Досылает уведомления, которые не ушли из-за сети: иначе падение службы осталось бы незамеченным."""
+    for _ in range(len(_undelivered)):
+        if not _notify_one(*_undelivered.popleft()):
+            break
 
 
 def show(msg, text, markup=None):
