@@ -69,6 +69,7 @@ def list_services():
 
 @ttl_cache(30)
 def timer_info():
+    """→ (режим, время, следующий запуск). У выключенного таймера время старое, поэтому берём выбранное в боте."""
     _, out = run(["systemctl", "show", "vps-autoupdate.timer", "-p", "TimersCalendar", "-p",
                   "NextElapseUSecRealtime", "-p", "UnitFileState", "-p", "ActiveState"])
     d = dict(x.split("=", 1) for x in out.splitlines() if "=" in x)
@@ -76,4 +77,4 @@ def timer_info():
     cal = cal.group(1).strip() if cal else ""
     tm = re.search(r"(\d\d):(\d\d)", cal)
     mode = "off" if d.get("ActiveState") != "active" else ("weekly" if cal[:3].isalpha() else "daily")
-    return mode, (f"{tm.group(1)}:{tm.group(2)}" if tm else SET["upd_time"]), d.get("NextElapseUSecRealtime", "")
+    return mode, (f"{tm.group(1)}:{tm.group(2)}" if tm and mode != "off" else SET["upd_time"]), d.get("NextElapseUSecRealtime", "")

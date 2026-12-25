@@ -198,6 +198,7 @@ KEEP_BASE='.env .env.* *.env *.db *.db3 *.sqlite *.sqlite3 *.session *.pem *.key
 # copy <откуда> <папка бота> <шаблоны> — копирует новую версию
 #   Пятый аргумент — куда записать, каких файлов раньше не было
 # undo <этот список> <папка бота> <шаблоны> — удаляет их: новый модуль сломал бы прежнюю версию
+# diff <архив> <копия> ""              — печатает такой же список для отката: что есть в архиве, но не в копии
 # keep <архив> <папка бота> <шаблоны>  — печатает, что из архива распаковывать нельзя
 DATA_PY=$(cat <<'PY'
 import fnmatch, json, os, shutil, sys, tarfile
@@ -213,6 +214,10 @@ if mode == "keep":
     with tarfile.open(src) as t:
         names = [m.name for m in t if not m.isdir() and kept(os.path.normpath(m.name).replace(os.sep, "/"))]
     sys.stdout.buffer.write("".join(n + "\n" for n in names).encode("utf-8", "surrogateescape"))
+    sys.exit()
+if mode == "diff":
+    old, now = ({os.path.normpath(m.name).replace(os.sep, "/") for m in tarfile.open(p) if not m.isdir()} for p in (src, dst))
+    json.dump(sorted(old - now), sys.stdout)
     sys.exit()
 if mode == "undo":
     with open(src, encoding="utf-8") as f:
@@ -282,7 +287,7 @@ make_backup() {   # $1 — id → B. Службы уже остановлены,
   tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
     || { rm -f "$B"; return 1; }
   chmod 600 "$B"
-  echo '[]' > "$B.added"   # деплой впишет сюда файлы, которых в этой копии нет
+  echo '[]' > "$B.added"   # деплой и откат впишут сюда файлы, которых в этой копии нет
 }
 stop_units() {
   echo "⏹ Останавливаю: $UNITS"
@@ -646,6 +651,11 @@ case "$cmd" in
     stop_units
     make_backup "$1" || { echo "❌ копия текущей версии не удалась — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1; }
     echo "⏪ Восстанавливаю $2"
+    # откат тоже добавляет файлы. Список нужен до замены: тогда он есть, даже если версия не запустится
+    if ! added=$(python3 -c "$DATA_PY" diff "$BK/$2" "$B" "" 2>/dev/null); then
+      echo "❌ копия не читается — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1
+    fi
+    echo "$added" > "$B.added"
     remove_added "$1" "$2"
     restore_backup "$BK/$2" || { start_check >/dev/null; echo "RESULT fail"; exit 1; }
     prune_backups "$1"   # только теперь: выбранная копия сама могла быть самой старой

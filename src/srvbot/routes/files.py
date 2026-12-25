@@ -5,7 +5,7 @@ import os
 from ..auth import confirm_kb, sess
 from ..router import action, ask_input, on_input, ref, route
 from ..shell import run_raw, srvctl
-from ..text import esc, fits, human, lost_symbols, pre, to_int
+from ..text import esc, fits, human, lost_symbols, pre, tg_len, to_int
 from ..tg import BACK, bg, kb, rk, send, send_file, show
 from ..validators import BadInput, integer, optional, parent, path_ok
 from .terminal import LONG
@@ -185,7 +185,7 @@ def go_to_input(m, text, _):
 @on_input("edit", pin=True)
 def edit_input(m, _, path):
     text = m.text or ""   # без strip: отступы и пустые строки в файле важны
-    if len(text) >= LONG:   # остаток придёт отдельным сообщением: ждать его нельзя, он затёр бы файл
+    if tg_len(text) >= LONG:   # остаток придёт отдельным сообщением: ждать его нельзя, он затёр бы файл
         send(m.chat.id, "❌ Слишком длинно: Telegram делит такой текст на части, и файл получился бы обрезанным. "
                         "Пришли его документом.", kb([[("✏️ Заменить", f"fe:{rk(path)}"), BACK]]))
         return

@@ -32,10 +32,15 @@ def visible(text):
                    for c in text)
 
 
+def tg_len(text):
+    """Длина, как её считает Telegram: в единицах UTF-16, эмодзи занимает две."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def lost_symbols(m):
     """Telegram превращает `x`, **x**, __x__ и ||x|| в оформление, а сами символы убирает: команда стала бы другой.
     Текст, целиком оформленный как код (так копируют команды), не искажён."""
-    size = len((m.text or "").encode("utf-16-le")) // 2
+    size = tg_len(m.text or "")
     return any(e.type in ("bold", "italic", "strikethrough", "spoiler", "code", "pre", "text_link")
                and not (e.type in ("code", "pre") and e.offset == 0 and e.length >= size)
                for e in getattr(m, "entities", None) or [])

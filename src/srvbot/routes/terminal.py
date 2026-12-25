@@ -9,7 +9,7 @@ from ..auth import confirm_kb, lock, require_unlock, sess, set_mode, unlocked
 from ..config import EXEC_TIMEOUT
 from ..router import action, command, route
 from ..shell import srvctl
-from ..text import ANSI, esc, fits, lost_symbols, pre
+from ..text import ANSI, esc, fits, lost_symbols, pre, tg_len
 from ..tg import BACK, error_text, kb, safe, send, send_file, show
 from ..validators import command_ok
 from .menu import main_kb
@@ -56,9 +56,9 @@ LONG = 2048
 def run_message(m, cmd, back=None):
     """Команда из сообщения. Искажённую по дороге не выполняем. back — режим, в который вернуться после PIN."""
     uid = m.from_user.id
-    if len(cmd) >= LONG:
+    if tg_len(m.text or "") >= LONG:   # вместе с «/sh »: делится всё сообщение
         set_mode(uid)
-        send(m.chat.id, f"⚠️ Длиннее {LONG} символов: Telegram делит такой текст на части, и они выполнились бы по отдельности. "
+        send(m.chat.id, f"⚠️ Слишком длинно (предел — {LONG} символов): Telegram делит такой текст, и части выполнились бы по отдельности. "
                         "Ничего не запустил и вышел из терминала. Пришли скрипт файлом через 📁 Файлы.", main_kb())
     elif lost_symbols(m):
         send(m.chat.id, "⚠️ Telegram превратил часть команды в оформление и убрал символы (<code>`</code>, <code>**</code>, "

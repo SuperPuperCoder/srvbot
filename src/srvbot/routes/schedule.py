@@ -41,6 +41,7 @@ def schedule(ctx):
 @route("sch:m", choice(*MODE_RU))
 def set_mode(ctx, mode):
     ctx.show("⏳ Меняю расписание…")
+    timer_info.clear()
     SET["upd_time"] = timer_info()[1]   # время, которое стоит на самом деле: его могли поменять на сервере
     save_state()
     apply_timer(ctx, mode)
@@ -50,6 +51,7 @@ def set_mode(ctx, mode):
 def set_time(ctx, at):
     SET["upd_time"] = at
     save_state()
+    timer_info.clear()   # в кэше прежнее время
     mode = timer_info()[0]
     if mode == "off":
         schedule_screen(ctx.msg)

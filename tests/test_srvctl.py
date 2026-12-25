@@ -355,6 +355,42 @@ def test_manual_rollback_removes_new_files(box):
     assert get(bot, "new.db") == "данные" and get(bot, "log.txt") == "написал сам бот"
 
 
+def test_rollback_there_and_back(box):
+    """v1 → v2 → откат → возврат на v2 → снова откат: возврат тоже добавляет файлы, и их надо убрать."""
+    bot = box.dir / "bot"
+    put(bot, {"main.py": "v1", "utils.py": "u1", ".env": "TOKEN=1", "app.db": "база"})
+    assert "RESULT ok" in deploy(box, "main.py=v2", "utils/__init__.py=пакет", "новый.py=1", "extra.db=данные")
+    v1 = backups(box)[-1]
+    assert "RESULT ok" in box("s rollback demo " + v1) and not (bot / "utils").exists()
+    v2 = backups(box)[-1]
+    put(bot, {".env": "TOKEN=2", "app.db": "база выросла"})
+    assert "RESULT ok" in box("s rollback demo " + v2) and (bot / "utils/__init__.py").exists() and get(bot, "main.py") == "v2"
+    again = backups(box)[-1]
+    assert len({v1, v2, again}) == 3
+    assert "RESULT ok" in box("s rollback demo " + again)
+    assert sorted(p.name for p in bot.iterdir()) == [".env", "app.db", "extra.db", "main.py", "utils.py"]
+    assert (get(bot, "main.py"), get(bot, ".env"), get(bot, "app.db")) == ("v1", "TOKEN=2", "база выросла")
+
+
+def test_rollback_to_broken_version_still_remembers_files(box):
+    bot = box.dir / "bot"
+    put(bot, {"main.py": "BROKEN", "utils.py": "u1", "only_old.py": "1"})
+    assert "RESULT ok" in deploy(box, "main.py=v2")
+    (bot / "only_old.py").unlink()
+    assert "RESULT fail" in box("s rollback demo " + backups(box)[-1])
+    assert "RESULT ok" in box("s rollback demo " + backups(box)[-1])
+    assert get(bot, "main.py") == "v2" and not (bot / "only_old.py").exists()
+
+
+def test_unreadable_backup_changes_nothing(box):
+    bot = box.dir / "bot"
+    put(bot, {"main.py": "v1"})
+    assert "RESULT ok" in deploy(box, "main.py=v2", "new.py=1")
+    put(box.dir / "bk", {backups(box)[-1]: "не архив"})
+    out = box("s rollback demo " + backups(box)[-1])
+    assert "RESULT fail" in out and "не читается" in out and get(bot, "main.py") == "v2" and (bot / "new.py").exists()
+
+
 def test_backups_of_one_second_do_not_overwrite(box):
     """Часы стоят, пока скрипт не подождёт: копия отката не должна затереть копию деплоя."""
     clock = 'date() { [ -f "$TOP/later" ] && echo 20260101-000001 || echo 20260101-000000; }\nsleep() { touch "$TOP/later"; }\n'

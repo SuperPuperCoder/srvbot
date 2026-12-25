@@ -284,7 +284,11 @@ def test_command_changed_by_telegram_is_not_run(user, executed):
         user.say("x" * size)
         user.say("хвост")
         user.say("/sh " + "x" * size)
+    user.say("/sh " + "x" * 2045)     # всего 2049: Telegram считает и сам «/sh »
+    user.say("/sh " + "📁" * 1100)    # эмодзи занимает две единицы
     assert executed == ["echo 📁"]
+    user.say("/sh " + "x" * 2000)
+    assert len(executed) == 2
 
 
 def test_long_or_changed_file_text_is_refused(user, calls):
@@ -292,6 +296,8 @@ def test_long_or_changed_file_text_is_refused(user, calls):
     user.press("fe:" + rk("/a.py"))
     assert "документом" in user.say("def init(): pass", [ent("italic", 4, 4)])
     assert "документом" in user.say("x" * 2100)
+    user.press("fe:" + rk("/a.py"))
+    assert "документом" in user.say("📁" * 1100)
     user.say("вторая часть")
     assert not any("Заменить содержимое" in t for t, _ in user.bot.sent)
 
@@ -360,6 +366,18 @@ def test_schedule_keeps_real_time(user, calls):
     calls.reply["systemctl"] = (0, "TimersCalendar={ OnCalendar=*-*-* 03:15:00 ; next }\nActiveState=active")
     user.press("sch:m:weekly")
     assert ("schedule", "weekly", "03:15") in calls
+    calls.reply["systemctl"] = (0, "TimersCalendar={ OnCalendar=*-*-* 05:45:00 ; next }\nActiveState=active")   # поменяли на сервере
+    user.press("sch:m:daily")
+    assert ("schedule", "daily", "05:45") in calls
+
+
+def test_time_chosen_while_updates_are_off(user, calls):
+    calls.reply["systemctl"] = (0, "TimersCalendar={ OnCalendar=*-*-* 04:30:00 ; next }\nActiveState=inactive")
+    user.press("sch")
+    user.press("sch:t:06:00")
+    assert "✓ 06:00" in user.bot.buttons and "✓ 04:30" not in user.bot.buttons
+    user.press("sch:m:daily")
+    assert [c for c in calls if c[0] == "schedule"] == [("schedule", "daily", "06:00")]
 
 
 def test_slow_actions_do_not_block_buttons(user, calls, monkeypatch):

@@ -122,5 +122,11 @@ want 0 "RESULT ok" bash -c 'srvctl deploy demo < /tmp/new.zip'
 is "$(cat /srv/demo/main.py)" "$work # v2"; is "$(stat -c %U /srv/demo/main.py)" demo
 want 0 "RESULT ok" srvctl rollback demo "$(srvctl backups demo | tail -n 1 | cut -f1)"
 is "$(cat /srv/demo/main.py)" "$work"; is "$(ls /srv/demo | tr '\n' ' ')" "app.db main.py "
+echo "-- возврат на новую версию и снова откат"
+newest() { srvctl backups demo | head -n 1 | cut -f1; }
+want 0 "RESULT ok" srvctl rollback demo "$(newest)"
+is "$(cat /srv/demo/main.py)" "$work # v2"; is "$(ls /srv/demo | tr '\n' ' ')" "app.db extra main.py "
+want 0 "RESULT ok" srvctl rollback demo "$(newest)"
+is "$(cat /srv/demo/main.py)" "$work"; is "$(cat /srv/demo/app.db)" 1; is "$(ls /srv/demo | tr '\n' ' ')" "app.db main.py "
 
 echo; [ "$fails" = 0 ] && echo "ВСЁ РАБОТАЕТ" || { echo "ОШИБОК: $fails"; exit 1; }
