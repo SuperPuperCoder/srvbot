@@ -97,7 +97,7 @@ deploy_target() {   # → DIR, UNITS, CHECK, V (venv или пусто)
 as_bot() { if [ -n "$B_USER" ]; then runuser -u "$B_USER" -- env HOME="$DIR" "$@"; else "$@"; fi; }
 
 # Данные бота: если такой файл уже есть, его не заменяют ни деплой, ни откат
-KEEP_BASE='.env *.env *.db *.db3 *.sqlite *.sqlite3 *.session *.pem *.key data/* config/*.json'
+KEEP_BASE='.env .env.* *.env *.db *.db3 *.sqlite *.sqlite3 *.session *.pem *.key data/* config/*.json'
 # copy <откуда> <папка бота> <шаблоны> — копирует новую версию
 # keep <архив> <папка бота> <шаблоны>  — печатает, что из архива распаковывать нельзя
 DATA_PY=$(cat <<'PY'

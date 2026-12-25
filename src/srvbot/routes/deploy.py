@@ -99,7 +99,8 @@ def new_version(ctx, name):
 @route("dpr", BOT, BACKUP, pin=True)
 def ask_rollback(ctx, name, backup):
     ctx.show(f"⏪ Откатить <b>{esc(DEPLOY[name])}</b> к версии <code>{esc(backup)}</code>?\n"
-             "Вернётся код. Базы, .env, токены и config/*.json останутся текущими. Перед откатом сохраню полную копию того, что есть.", confirm_kb(("rollback", name, backup), f"dpb:{name}"))
+             "Вернётся код. Базы, .env, токены и config/*.json останутся текущими. "
+             "Перед откатом сохраню полную копию того, что есть.", confirm_kb(("rollback", name, backup), f"dpb:{name}"))
 
 
 @on_input("deploy", pin=True, file=True)

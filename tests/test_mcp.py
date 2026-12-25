@@ -117,9 +117,17 @@ def test_hidden_password_is_never_overwritten(host):
 @pytest.mark.parametrize("line", [
     "Authorization: Bearer hunter22.x", '{"password": "ab\\"hunter22"}', "password = ab;hunter22", "DB_PASS=hunter22", "pwd='a hunter22'",
     "client-secret-v2: hunter22", "AWS_SECRET_ACCESS_KEY=hunter22", "MY_TOKEN=hunter22",
-    "mysql --password hunter22", "app --api-key hunter22 --x"])
+    "mysql --password hunter22", "app --api-key hunter22 --x", "PASS: hunter22", "redis://:hunter22@h/0",
+    "postgres://u:p@hunter22@h/x", "<db-password>hunter22</db-password>", "define('DB_PASSWORD', 'hunter22');",
+    "CREATE USER a IDENTIFIED BY 'hunter22'"])
 def test_secrets_are_hidden(line):
     assert "hunter22" not in mcp.hide_secrets(line) and "[скрыто]" in mcp.hide_secrets(line)
+
+
+@pytest.mark.parametrize("name", [".env.bak", ".env~", "config.env.bak-20260101-120000", "config.env.mcp-bak", "server.key.old",
+                                  "a.pem.1", "a.key.bak.2", ".htpasswd"])
+def test_copies_of_secret_files_are_closed(name):
+    assert mcp.is_secret("/srv/" + name) and not mcp.is_secret("/srv/nginx.conf.bak") and not mcp.is_secret("/srv/~")
 
 
 def test_command_output_and_time_are_limited(host):
@@ -136,7 +144,7 @@ def test_command_output_and_time_are_limited(host):
 
 def test_hiding_secrets_is_fast_on_huge_lines():
     t = time.monotonic()
-    for s in ("a", "a-", "a.", "token", "--", "--token "):
+    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@"):
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
     assert time.monotonic() - t < 15
 
@@ -158,6 +166,8 @@ def test_edit_file(host):
     assert edit("qwerty99") == edit("qwerty00") and edit("secret = qwe")[1] and edit("")[1]
     assert not edit("раз\nдва", "три\nчетыре")[1]
     assert path.read_bytes() == "три\r\nчетыре\r\nдва\r\nsecret = qwerty99\r\n".encode()
+    assert "стал бы виден" in edit("secret = ", "note ")[0] and "стал бы виден" in edit("secret = ", "token = 1\nnote ")[0]
+    assert not edit("secret = ", "password = ")[1] and "qwerty99" in path.read_text(encoding="utf-8")
     assert "вне разрешённых" in edit("чужое", p=host.root / "outside.txt")[0]
     assert "секреты" in edit("TOKEN", p=host.dir / ".env")[0]
     path.write_bytes(b"\xff\xfe abc")

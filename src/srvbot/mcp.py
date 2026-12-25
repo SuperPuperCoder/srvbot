@@ -31,19 +31,25 @@ CMD_TIMEOUT = 60
 FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc/srvbot")
 # Файлы с секретами закрыты всегда, даже если лежат в разрешённой папке
 SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.session", "id_rsa*", "id_ed25519*",
-                "id_ecdsa*", "shadow*", "gshadow*", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
+                "id_ecdsa*", "shadow*", "gshadow*", ".netrc", ".envrc", ".my.cnf", "*htpasswd",
+                "kubeconfig*", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
                 ".*_history", "credentials*", "secrets*")
+# Копия секретного файла — тоже секрет: config.env.bak-20260101-120000, .env~, server.key.old
+COPY_SUFFIX = re.compile(r"(~|\.(bak|old|orig|save|copy|tmp|swp|mcp-bak|\d+)([-_.]?\d[\d-]*)?)$")
 SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials")
 SECRET_TEXT = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
     (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
     # начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
-    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|secret|token|api_?key|private_?key|access_?key|authorization)"""
-                r"""[\w-]{0,64}["']?[ \t]*[=:][ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
+    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization)"""
+                r"""[\w-]{0,64}["']?[ \t]*(?:[=:]|,(?=[ \t]*["']))[ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
      r"\1[скрыто]"),
     (re.compile(r"(?i)(--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
-    (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]+:)[^\s@/]+@"), r"\1[скрыто]@"),
+    (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]*:)[^\s/]+@"), r"\1[скрыто]@"),
+    (re.compile(r"(?i)(<[\w:-]{0,40}?(?:password|passwd|secret|token|api-?key)[\w-]{0,40}>)[^<\n]+"), r"\1[скрыто]"),
+    (re.compile(r"(?i)(\bidentified[ \t]+by[ \t]+)('[^'\n]*'|\"[^\"\n]*\")"), r"\1[скрыто]"),
+    (re.compile(r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+"), "[скрыт токен]"),
 )
 HIDDEN = re.compile(r"\[скрыт[^\]\n]*\]", re.I)   # метки, которые hide_secrets ставит вместо секретов
 UNIT = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
@@ -108,7 +114,11 @@ def clip(text, limit=MAX_OUT):
 
 def is_secret(path):
     parts = path.replace("\\", "/").lower().split("/")
-    return any(p in SECRET_DIRS for p in parts) or any(fnmatch.fnmatchcase(parts[-1], n) for n in SECRET_NAMES)
+    name, names = parts[-1], [parts[-1]]
+    while (shorter := COPY_SUFFIX.sub("", name)) not in ("", name):
+        name = shorter
+        names.append(name)
+    return any(p in SECRET_DIRS for p in parts) or any(fnmatch.fnmatchcase(n, rx) for n in names for rx in SECRET_NAMES)
 
 
 class Host:
@@ -166,6 +176,8 @@ class Host:
             raise ToolError(f"двоичный файл, {size} Б")
         lines = hide_secrets(data.decode("utf-8", "replace")).splitlines()
         part = lines[offset - 1:offset - 1 + limit]
+        if not part:
+            return f"{path}: строк всего {len(lines)}, с {offset}-й ничего нет"
         head = f"{path}: строки {offset}–{offset - 1 + len(part)} из {len(lines)}"
         return head + (f" (прочитано только начало, файл {size} Б)" if size > MAX_FILE else "") + "\n" + "\n".join(part)
 
@@ -238,11 +250,16 @@ class Host:
         if "\r\n" in text:   # read_file показывает строки без \r
             old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
         # ищем и в тексте без секретов: иначе ответ «найдено» позволял бы подбирать пароль
-        if not old or old not in hide_secrets(text):
+        shown = hide_secrets(text)
+        if not old or old not in shown:
             raise ToolError("такого фрагмента в файле нет, перечитай файл")
         if text.count(old) != 1:
             raise ToolError("фрагмент встречается несколько раз, возьми больше соседних строк")
-        return self._replace(real, before, text.replace(old, new).encode("utf-8"))
+        result = text.replace(old, new)
+        # переименовав «password =» во что-то безобидное, модель увидела бы сам пароль
+        if hide_secrets(hide_secrets(result)) != hide_secrets(shown.replace(old, new)):
+            raise ToolError("после такой правки скрытый секрет стал бы виден, измени строку с секретом вручную")
+        return self._replace(real, before, result.encode("utf-8"))
 
     def _before(self, path):
         with self._open(path) as f:
