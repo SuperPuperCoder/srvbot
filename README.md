@@ -172,4 +172,4 @@ def monitoring(ctx, hours):
 
 ## 📄 Лицензия
 
-[MIT](LICENSE) © SuperPuperCoder
+[MIT](LICENSE), [перевод на русский](LICENSE.ru.md) © SuperPuperCoder
