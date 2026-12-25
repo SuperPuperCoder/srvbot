@@ -44,7 +44,7 @@ readonly UNIT_DIR=/etc/systemd/system
 readonly GAI_CONF=/etc/gai.conf
 readonly GAI_LINE='precedence ::ffff:0:0/96  100'   # IPv4-адреса — с наивысшим приоритетом
 readonly GAI_MARK='# srvkit: предпочитать IPv4'
-readonly PY_REQS=("pyTelegramBotAPI==4.37.1" "psutil")
+readonly PY_REQS=("pyTelegramBotAPI==4.37.0" "psutil")
 readonly PY_AI=("anthropic==2.25.0")           # нужна только разделу «ИИ»: без неё бот работает
 readonly AI_URL_DEFAULT=https://smertapi.top/v1
 readonly AI_MODEL_DEFAULT=claude-sonnet-5-5
