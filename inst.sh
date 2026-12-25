@@ -51,7 +51,6 @@ readonly GAI_LINE='precedence ::ffff:0:0/96  100'   # IPv4-адреса — с �
 readonly GAI_MARK='# srvkit: предпочитать IPv4'
 readonly PY_REQS=("pyTelegramBotAPI==4.37.0" "psutil")
 readonly PY_AI=("anthropic==2.25.0")           # нужна только разделу «ИИ»: без неё бот работает
-readonly AI_URL_DEFAULT=https://smertapi.top/v1
 readonly AI_MODEL_DEFAULT=claude-sonnet-5-5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly HERE
@@ -169,7 +168,7 @@ find_venv() {
 # ---------------------------------------------------------------- реестр ботов
 # Формат /etc/srvbot/bots.d/<id>.conf — строки KEY="значение". Файл только
 # разбирается (не выполняется), каждое поле проверяется.
-readonly BOT_KEYS='TITLE|DIR|UNITS|ENTRY|CHECK|SECRETS|LIB|RESTART|LEGACY|PRESTOP'
+readonly BOT_KEYS='TITLE|DIR|UNITS|ENTRY|CHECK|SECRETS|LIB|RESTART|LEGACY|PRESTOP|USER'
 
 bot_ids() { local f; for f in "$BOTS_D"/*.conf; do [ -f "$f" ] && basename "$f" .conf; done; return 0; }
 
@@ -177,17 +176,20 @@ bot_ids() { local f; for f in "$BOTS_D"/*.conf; do [ -f "$f" ] && basename "$f" 
 bot_load() {
   local id=$1 f="$BOTS_D/$1.conf" line rx="^($BOT_KEYS)=\"([^\"]*)\"" u e
   [[ $id =~ ^[a-z0-9_-]{1,16}$ && -f $f ]] || return 1
-  local TITLE="" DIR="" UNITS="" ENTRY="" CHECK="" SECRETS="" LIB="" RESTART="" LEGACY="" PRESTOP=""
+  # shellcheck disable=SC2034  # лишние поля читают srvctl и автообновление
+  local TITLE="" DIR="" UNITS="" ENTRY="" CHECK="" SECRETS="" LIB="" RESTART="" LEGACY="" PRESTOP="" USER=""
   while IFS= read -r line || [ -n "$line" ]; do
     [[ $line =~ $rx ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
   done < "$f"
   [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ && $DIR != *..* ]] || { warn "$id: недопустимая DIR"; return 1; }
+  [[ -z $USER || $USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { warn "$id: недопустимый USER"; return 1; }
+  if [ "$USER" = root ]; then USER=""; fi
   read -ra B_UNITS <<< "$UNITS"
   read -ra B_ENTRY <<< "$ENTRY"
   [ ${#B_UNITS[@]} -gt 0 ] || { warn "$id: пустой UNITS"; return 1; }
   for u in "${B_UNITS[@]}"; do [[ $u =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || { warn "$id: имя службы $u"; return 1; }; done
   for e in "${B_ENTRY[@]}"; do [[ $e =~ ^[A-Za-z0-9._/-]+$ && $e != *..* ]] || { warn "$id: ENTRY $e"; return 1; }; done
-  B_ID=$id B_TITLE=${TITLE:-$id} B_DIR=$DIR B_SECRETS=$SECRETS B_LEGACY=$LEGACY B_PRESTOP=$PRESTOP
+  B_TITLE=${TITLE:-$id} B_DIR=$DIR B_SECRETS=$SECRETS B_LEGACY=$LEGACY B_PRESTOP=$PRESTOP B_USER=$USER
   B_TITLE=${B_TITLE//%/}   # % в Description — спецсимвол systemd
 }
 
@@ -209,7 +211,10 @@ ENTRY    чем запускать каждую службу (по порядк�
          *.sh — через bash, иначе — как исполняемый файл. Пусто — службы уже
          созданы вручную, inst.sh их не трогает
 CHECK    файлы/папки, по которым деплой узнаёт архив этого бота (хотя бы один)
-SECRETS  файлы с токенами и базы (относительно DIR) — права 600, аудит
+SECRETS  файлы с токенами и базы (относительно DIR) — права 600, аудит; деплой и откат их не заменяют
+         (кроме *.py). Базы *.db, *.sqlite*, .env, data/ и config/*.json защищены и без этого
+USER     от какого пользователя работает бот; пусто — root. Папка DIR должна принадлежать ему:
+         chown -R имя: папка. В /root такому пользователю не попасть, бота нужно держать, например, в /opt
 LIB      "пакет:модуль" — автообновление не меняет версию пакета и проверяет импорт
 RESTART  какие службы перезапускать после обновления библиотек (по умолчанию все)
 LEGACY   шаблон процесса, запущенного вручную (tmux) — остановится при установке
@@ -436,7 +441,7 @@ backup_current() {
   has_code "$cur" || return 0
   dst="$BACKUPS/$(date +%Y%m%d-%H%M%S)"
   install -d -m 700 "$BACKUPS" "$dst"
-  if [ -d "$cur/srvbot" ]; then cp -rp "$cur/srvbot" "$dst/"; else cp -p "$cur/bot.py" "$dst/"; fi
+  if [ -d "$cur/srvbot" ]; then cp -Rp "$cur/srvbot" "$dst/"; else cp -p "$cur/bot.py" "$dst/"; fi
   cp -p "$SRVCTL" "$dst/" 2>/dev/null || true
   cp -p "$AUTOUPD" "$dst/" 2>/dev/null || true
   ls -1d "$BACKUPS"/*/ 2>/dev/null | sort | head -n -"$KEEP_BACKUPS" | xargs -r rm -rf
@@ -450,7 +455,7 @@ install_payload() {   # $1 — папка с кодом, srvctl и vps-autoupdat
       # собираем рядом и подменяем папку целиком: удалённые модули не останутся от старой версии
       rm -rf "$APP/src.new" "$APP/src.old"
       mkdir -p "$APP/src.new"
-      cp -r "$1/srvbot" "$APP/src.new/"
+      cp -R "$1/srvbot" "$APP/src.new/"
       chown -R root:root "$APP/src.new"
       chmod -R u=rwX,go=rX "$APP/src.new"
       if [ -d "$APP/src" ]; then mv "$APP/src" "$APP/src.old"; fi
@@ -528,7 +533,7 @@ install_ai_lib() {
 step_srvbot() {
   step "srvbot"
   id srvbot >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$APP" --shell /usr/sbin/nologin srvbot
-  id -nG srvbot | grep -qw systemd-journal || usermod -aG systemd-journal srvbot
+  grep -qw systemd-journal <<< "$(id -nG srvbot)" || usermod -aG systemd-journal srvbot
   install -d -m 755 -o root -g root "$APP"
   install_payload "$WORK"
 
@@ -600,6 +605,8 @@ setup_bot_units() {
   [ ${#B_ENTRY[@]} -gt 0 ] || { ok "$B_TITLE: службы ведёшь сам (ENTRY пуст)"; return 0; }
   [ ${#B_ENTRY[@]} -eq ${#B_UNITS[@]} ] || { warn "$B_TITLE: ENTRY и UNITS разной длины"; return 0; }
 
+  [ -z "$B_USER" ] || id "$B_USER" >/dev/null 2>&1 || { warn "$B_TITLE: нет пользователя $B_USER"; return 0; }
+
   for e in "${B_ENTRY[@]}"; do
     if [[ $e == *.py ]] && [ -z "$venv" ]; then
       venv=$(find_venv "$B_DIR" "${B_LEGACY:-$e}") \
@@ -625,7 +632,8 @@ StartLimitBurst=10
 $extra
 
 [Service]
-Type=simple
+Type=simple${B_USER:+
+User=$B_USER}
 WorkingDirectory=$B_DIR
 ExecStart=$execl
 Environment=PYTHONUNBUFFERED=1
@@ -833,15 +841,43 @@ mode_status() {
   done
 }
 
+# Спрашивает, от кого запускать нового бота → BOT_USER (пусто — root). По умолчанию не root, если папка это позволяет
+ask_bot_user() {   # $1 папка, $2 id
+  local dir=$1 owner def
+  owner=$(stat -c %U "$dir")
+  if [[ $owner =~ ^[a-z_][a-z0-9_-]{0,31}$ && $owner != root ]]; then def=$owner
+  elif [[ $dir == /root/* || $dir != /*/* ]]; then
+    def=root
+    warn "в $dir может работать только root: взломанный бот получит весь сервер. Безопаснее перенести его в /opt/$2 и подключить оттуда"
+  else def=bot-$2; fi
+  read -rp "От какого пользователя запускать бота (папка перейдёт ему; root — полный доступ к серверу) [$def]: " BOT_USER
+  BOT_USER=${BOT_USER:-$def}
+  if [ "$BOT_USER" = root ]; then BOT_USER=""; return 0; fi
+  [[ $BOT_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $BOT_USER != srvbot && $BOT_USER != "$MCP_USER" ]] || die "недопустимое имя пользователя"
+  [[ $dir == /*/* ]] || die "$dir — общая папка, отдельному пользователю её отдавать нельзя"
+  id "$BOT_USER" >/dev/null 2>&1 \
+    || useradd --system --user-group --no-create-home --home-dir "$dir" --shell /usr/sbin/nologin "$BOT_USER"
+  runuser -u "$BOT_USER" -- test -x "$(dirname "$dir")" \
+    || die "$BOT_USER не может попасть в $dir. Перенеси бота, например, в /opt/$2 или выбери root"
+}
+
+# venv мог остаться в чужой папке (например, python из /root) — бот от своего пользователя его не запустит
+check_venv_user() {   # $1 папка бота, $2 venv
+  local f
+  for f in "$2/bin/python" "$(readlink -f "$2/bin/python")"; do
+    [[ $f == "$1"/* ]] || runuser -u "$BOT_USER" -- test -x "$f" || die "$BOT_USER не может запустить $f: пересоздай venv в $1 или выбери root"
+  done
+}
+
 mode_add() {
   installed || die "сначала установи srvbot: bash inst.sh"
   [ -t 0 ] || die "нужен интерактивный терминал"
-  local dir id title entry unit units="" entries="" lib="" secrets="" f venv
+  local dir id title entry unit units="" entries="" lib="" secrets="" f venv BOT_USER=""
   step "Новый бот"
   read -rp "Папка бота (например /root/mybot): " dir
   dir=${dir%/}
   [[ $dir =~ ^/[A-Za-z0-9._/-]+$ && $dir != *..* && -d $dir ]] || die "нет такой папки (или в пути пробелы/спецсимволы)"
-  id=$(basename "$dir" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_\n-' '-' | cut -c1-16)
+  id=$(basename "$dir" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_\n-' '-' | cut -c1-16)
   read -rp "Короткий id [$id]: " f; id=${f:-$id}
   [[ $id =~ ^[a-z0-9_-]{1,16}$ ]] || die "id: a-z 0-9 _ -, до 16 символов"
   [ -f "$BOTS_D/$id.conf" ] && die "бот $id уже есть ($BOTS_D/$id.conf)"
@@ -859,8 +895,10 @@ mode_add() {
     read -rp "Имя службы для $e [$unit]: " f; units="$units ${f:-$unit}"
   done
 
+  ask_bot_user "$dir" "$id"
   if [[ " $entries" == *.py* ]]; then
     venv=$(find_venv "$dir" "${entries%% *}") || die "не нашёл venv в $dir — создай: python3 -m venv $dir/.venv"
+    [ -z "$BOT_USER" ] || check_venv_user "$dir" "$venv"
     "$venv/bin/python" -c 'import telebot' 2>/dev/null && lib="pyTelegramBotAPI:telebot"
     "$venv/bin/python" -c 'import aiogram' 2>/dev/null && lib="aiogram:aiogram"
   fi
@@ -879,11 +917,15 @@ CHECK="${entries%% *}"
 SECRETS="$secrets"
 LIB="$lib"
 LEGACY="${entries%% *}"
+USER="$BOT_USER"
 EOF
   bot_load "$id" || { rm -f "$BOTS_D/$id.conf"; die "конфиг не прошёл проверку"; }
   ok "записан $BOTS_D/$id.conf"
   BOT_UNITS=()
   setup_bot_units "$id" install
+  if [ -n "$BOT_USER" ]; then   # после остановки ручного запуска: он ещё мог создавать файлы от root
+    sleep 1; chown -RhP "$BOT_USER:" "$dir"; ok "папка $dir принадлежит $BOT_USER"
+  fi
   step_secrets
   CHANGED+=(registry)   # srvbot перечитает реестр при перезапуске
   step_start || exit 1
@@ -970,8 +1012,8 @@ mode_ai() {
     return 0
   fi
   [ -t 0 ] || die "нужен интерактивный терминал"
-  url=$(get_conf AI_BASE_URL "$AI_URL_DEFAULT") model=$(get_conf AI_MODEL "$AI_MODEL_DEFAULT")
-  read -rp "Адрес API [$url]: " key; url=${key:-$url}
+  url=$(get_conf AI_BASE_URL "") model=$(get_conf AI_MODEL "$AI_MODEL_DEFAULT")
+  read -rp "Адрес API [${url:-например https://api.example.com/v1}]: " key; url=${key:-$url}
   [[ $url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$ ]] || die "нужен адрес вида https://host/v1"
   read -rsp "Ключ API (ввод скрыт, Enter — оставить прежний): " key; echo
   key=${key:-$(get_conf AI_API_KEY "")}
@@ -1028,7 +1070,7 @@ mode_mcp() {
   local mode=read logs=0 cur d real dirs=() a
   cur=$(sed -n 's/^MCP_DIRS=//p' "$MCP_CONF" 2>/dev/null || true)
   echo "ИИ будет работать от отдельного пользователя $MCP_USER: без root и sudo, токен и ключ API ему не видны."
-  warn "Всё, что ИИ прочитает, уходит на адрес API: $(get_conf AI_BASE_URL "$AI_URL_DEFAULT")"
+  warn "Всё, что ИИ прочитает, уходит на адрес API: $(get_conf AI_BASE_URL "ещё не задан, спросит bash inst.sh ai")"
   read -rp "Папки, которые ему открыть, через пробел (Enter — ${cur:-никакие}, «-» — никакие): " a
   case $a in "") a=$cur ;; -) a="" ;; esac
   for d in $a; do real=$(mcp_dir "$d") && dirs+=("$real"); done

@@ -36,10 +36,13 @@ SECRET_TEXT = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
     (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
-    (re.compile(r"(?i)([\w-]*(?:password|passwd|secret|token|api_?key)[\w-]*[\"']?[ \t]*[=:][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"),
+    # начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
+    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|secret|token|api_?key|private_?key|access_?key|authorization)"""
+                r"""[\w-]{0,64}["']?[ \t]*[=:][ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
      r"\1[скрыто]"),
-    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@"), r"\1[скрыто]@"),
+    (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]+:)[^\s@/]+@"), r"\1[скрыто]@"),
 )
+HIDDEN = re.compile(r"\[скрыт[^\]\n]*\]", re.I)   # метки, которые hide_secrets ставит вместо секретов
 UNIT = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
 
 
@@ -87,6 +90,13 @@ def hide_secrets(text):
     for rx, repl in SECRET_TEXT:
         text = rx.sub(repl, text)
     return text
+
+
+def no_marks(text, before=""):
+    """Модель видит метку вместо пароля. Запиши она метку в файл — настоящий пароль пропал бы."""
+    if len(HIDDEN.findall(text)) > len(HIDDEN.findall(before)):
+        raise ToolError("в тексте есть метка [скрыто]: на её месте настоящий секрет, которого ты не видишь, и он был бы затёрт. "
+                        "Меняй только нужные строки через edit_file, а строку с секретом не трогай")
 
 
 def clip(text, limit=MAX_OUT):
@@ -211,16 +221,38 @@ class Host:
     # ---- изменения (только режим full)
     def write_file(self, path, content):
         real = self._path(path)
-        old = os.path.exists(real)
-        if old:
-            with self._open(path) as f:
-                before = f.read(MAX_FILE + 1)
-            if len(before) > MAX_FILE:
-                raise ToolError("файл слишком большой для правки")
+        before = self._before(path) if os.path.exists(real) else None
+        no_marks(content, (before or b"").decode("utf-8", "replace"))
+        return self._replace(real, before, content.encode("utf-8"))
+
+    def edit_file(self, path, old, new):
+        real, before = self._path(path), self._before(path)
+        no_marks(old + new)
+        try:
+            text = before.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError("файл не в UTF-8, править его нельзя") from None
+        if "\r\n" in text:   # read_file показывает строки без \r
+            old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+        # ищем и в тексте без секретов: иначе ответ «найдено» позволял бы подбирать пароль
+        if not old or old not in hide_secrets(text):
+            raise ToolError("такого фрагмента в файле нет, перечитай файл")
+        if text.count(old) != 1:
+            raise ToolError("фрагмент встречается несколько раз, возьми больше соседних строк")
+        return self._replace(real, before, text.replace(old, new).encode("utf-8"))
+
+    def _before(self, path):
+        with self._open(path) as f:
+            data = f.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            raise ToolError("файл слишком большой для правки")
+        return data
+
+    def _replace(self, real, before, data):
+        if before is not None:
             self._write(real + ".mcp-bak", before, stat.S_IMODE(os.stat(real).st_mode))
-        data = content.encode("utf-8")
         self._write(real, data, 0o640)
-        return f"записано байт: {len(data)}" + (f", прежняя версия: {real}.mcp-bak" if old else "")
+        return f"записано байт: {len(data)}" + (f", прежняя версия: {real}.mcp-bak" if before is not None else "")
 
     @staticmethod
     def _write(real, data, mode):
@@ -230,6 +262,7 @@ class Host:
             f.write(data)
 
     def run_command(self, command):
+        no_marks(command)
         return self._run(["/bin/bash", "-c", command], CMD_TIMEOUT)
 
     @staticmethod
@@ -276,7 +309,11 @@ READ_TOOLS = (
 LOG_TOOL = _tool("service_logs", "Последние строки журнала службы", {"unit": _s("имя службы", 64), "lines": _i("сколько строк", 500)},
                  ["unit"])
 FULL_TOOLS = (
-    _tool("write_file", "Записать файл целиком; прежняя версия сохраняется рядом", {"path": _s("полный путь"),
+    _tool("edit_file", "Заменить один фрагмент текстового файла; прежняя версия сохраняется рядом. Для правки существующего файла "
+          "используй это: скрытые секреты останутся на месте", {"path": _s("полный путь"),
+          "old": _s("фрагмент как в файле, встречается ровно один раз", 100_000), "new": _s("чем заменить", 100_000)},
+          ["path", "old", "new"], ro=False),
+    _tool("write_file", "Записать файл целиком, лучше для новых файлов; прежняя версия сохраняется рядом", {"path": _s("полный путь"),
           "content": _s("новое содержимое", 500_000)}, ["path", "content"], ro=False),
     _tool("run_command", "Выполнить команду bash без прав root", {"command": _s("команда")}, ["command"], ro=False),
 )

@@ -29,6 +29,25 @@ def sample_procs():
     M.proc_cpu = {p.pid: p.info["cpu_percent"] or 0.0 for p in psutil.process_iter(["cpu_percent"])}
 
 
+def disks():
+    """[(точка монтирования, использование)]: корень и остальные настоящие диски, каждый один раз."""
+    found = {}
+    for p in psutil.disk_partitions(all=False):
+        # в песочнице systemd один диск смонтирован много раз (/usr, /etc) — берём самый короткий путь
+        if p.fstype not in ("squashfs", "tmpfs", "overlay", "iso9660", "udf", "erofs") \
+                and len(p.mountpoint) < len(found.get(p.device, p.mountpoint + " ")):
+            found[p.device] = p.mountpoint
+    out = []
+    for m in sorted({"/", *found.values()}):
+        try:
+            u = psutil.disk_usage(m)
+        except OSError:
+            continue
+        if u.total:
+            out.append((m, u))
+    return out
+
+
 def main_iface():
     try:
         with open("/proc/net/route") as f:

@@ -44,16 +44,19 @@ valid_cname() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "нед
 
 # ---- реестр ботов: /etc/srvbot/bots.d/<id>.conf, строки KEY="значение".
 # Файл только разбирается (не выполняется); владелец root, srvbot его менять не может.
-bot_load() {   # bot_load <id> → B_DIR, B_UNITS, B_CHECK, B_SECRETS, B_TITLE
-  local f="$BOTS_D/${1:-}.conf" line rx='^(TITLE|DIR|UNITS|CHECK|SECRETS)="([^"]*)"' u
+bot_load() {   # bot_load <id> → B_DIR, B_UNITS, B_CHECK, B_SECRETS, B_USER (пусто — root)
+  local f="$BOTS_D/${1:-}.conf" line rx='^(DIR|UNITS|CHECK|SECRETS|USER)="([^"]*)"' u
   [[ ${1:-} =~ ^[a-z0-9_-]{1,16}$ && -f $f ]] || return 1
-  local TITLE="" DIR="" UNITS="" CHECK="" SECRETS=""
+  local DIR="" UNITS="" CHECK="" SECRETS="" USER=""
   while IFS= read -r line || [ -n "$line" ]; do
     [[ $line =~ $rx ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
   done < "$f"
   [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ && $DIR != *..* && -n $UNITS ]] || return 1
   for u in $UNITS; do [[ $u =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || return 1; done
-  B_TITLE=${TITLE:-$1} B_DIR=$DIR B_UNITS=$UNITS B_CHECK=$CHECK B_SECRETS=$SECRETS
+  # опечатка в USER не должна молча превращаться в root
+  [[ -z $USER || $USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || return 1
+  [ "$USER" = root ] && USER=""
+  B_DIR=$DIR B_UNITS=$UNITS B_CHECK=$CHECK B_SECRETS=$SECRETS B_USER=$USER
 }
 bot_ids() { local f; for f in "$BOTS_D"/*.conf; do [ -f "$f" ] && basename "$f" .conf; done; return 0; }
 ctl_units() {   # службы, которыми бот управляет без PIN
@@ -74,8 +77,76 @@ deploy_target() {   # → DIR, UNITS, CHECK, V (venv или пусто)
   bot_load "${1:-}" || { echo "неизвестный бот"; exit 2; }
   DIR=$B_DIR UNITS=$B_UNITS CHECK=$B_CHECK
   [ -d "$DIR" ] || { echo "нет папки $DIR"; exit 2; }
+  [ -z "$B_USER" ] || id "$B_USER" >/dev/null 2>&1 || { echo "нет пользователя $B_USER"; exit 2; }
+  KEEP=$KEEP_BASE
+  for f in $B_SECRETS; do   # *.py из SECRETS — всё-таки код, он обновляется
+    [[ $f == *.py || $f == *..* || $f == /* ]] || KEEP="$KEEP $f"
+  done
   V=""
   for v in "$DIR/.venv" "$DIR/venv" "$DIR/env"; do [ -x "$v/bin/python" ] && { V=$v; break; }; done
+}
+# Файлы бота меняем от его пользователя: root не должен писать по ссылкам и запускать pip в папке, которой владеет бот
+as_bot() { if [ -n "$B_USER" ]; then runuser -u "$B_USER" -- env HOME="$DIR" "$@"; else "$@"; fi; }
+
+# Данные бота: если такой файл уже есть, его не заменяют ни деплой, ни откат
+KEEP_BASE='.env *.env *.db *.db3 *.sqlite *.sqlite3 *.session *.pem *.key data/* config/*.json'
+# copy <откуда> <папка бота> <шаблоны> — копирует новую версию
+# keep <архив> <папка бота> <шаблоны>  — печатает, что из архива распаковывать нельзя
+DATA_PY=$(cat <<'PY'
+import fnmatch, os, shutil, sys, tarfile
+mode, src, dst, patterns = sys.argv[1:5]
+patterns = [os.path.normpath(p).replace(os.sep, "/") for p in patterns.split()]
+def kept(rel):
+    # журнал sqlite неотделим от базы: старый -wal рядом с новой базой её испортит
+    base = next((rel[:-len(s)] for s in ("-wal", "-shm", "-journal") if rel.endswith(s)), rel)
+    name = base.rsplit("/", 1)[-1]
+    mine = any(fnmatch.fnmatchcase(base, p) or fnmatch.fnmatchcase(name, p) or base.startswith(p + "/") for p in patterns)
+    return mine and any(os.path.lexists(os.path.join(dst, r)) for r in (rel, base))
+if mode == "keep":
+    with tarfile.open(src) as t:
+        names = [m.name for m in t if not m.isdir() and kept(os.path.normpath(m.name).replace(os.sep, "/"))]
+    sys.stdout.buffer.write("".join(n + "\n" for n in names).encode("utf-8", "surrogateescape"))
+    sys.exit()
+SKIP = {".venv", "venv", "env", "__pycache__", ".git", "build", "__MACOSX"}
+n = 0
+found = []
+for root, dirs, files in os.walk(src):
+    dirs[:] = [d for d in dirs if d not in SKIP]
+    found += [os.path.relpath(os.path.join(root, f), src).replace(os.sep, "/") for f in files]
+mine = {rel for rel in found if kept(rel)}   # решаем до копирования: база из архива не должна влиять на свой журнал
+for rel in found:
+    if rel in mine:
+        print("🔒 оставил твой:", rel)
+        continue
+    sp, target = os.path.join(src, rel), os.path.join(dst, rel)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    old = os.stat(target).st_mode & 0o7777 if os.path.exists(target) else None
+    if os.path.islink(target):
+        os.unlink(target)
+        old = None
+    shutil.copyfile(sp, target)
+    os.chmod(target, (old | (os.stat(sp).st_mode & 0o111)) if old is not None else os.stat(sp).st_mode & 0o777)
+    n += 1
+print(f"📄 Обновлено файлов: {n}, сохранено твоих: {len(mine)}")
+PY
+)
+
+list_backups() {   # $1 — id; новые сверху. Точный шаблон: у ботов my и my-2 копии не должны смешиваться
+  find "$BK" -maxdepth 1 -type f -name "$1-*.tar.gz" 2>/dev/null | grep -E "/$1-[0-9]{8}-[0-9]{6}\.tar\.gz$" | sort -r
+}
+prune_backups() { list_backups "$1" | tail -n +6 | xargs -r rm -f; }
+make_backup() {   # $1 — id → B. Службы уже остановлены, иначе база попадёт в копию недописанной
+  mkdir -p "$BK" && chmod 700 "$BK"
+  B="$BK/$1-$(date +%Y%m%d-%H%M%S).tar.gz"
+  echo "📦 Копия текущей версии вместе с базой: $(basename "$B")"
+  tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
+    || { rm -f "$B"; return 1; }
+  chmod 600 "$B"
+}
+stop_units() {
+  echo "⏹ Останавливаю: $UNITS"
+  # shellcheck disable=SC2086
+  systemctl stop $UNITS
 }
 start_check() {  # запускает службы, печатает упавшие
   local u bad=""
@@ -85,12 +156,20 @@ start_check() {  # запускает службы, печатает упавш�
   for u in $UNITS; do systemctl is-active -q "$u" || bad="$bad $u"; done
   echo "$bad"
 }
-restore_backup() {  # $1 — архив
+restore_backup() {  # $1 — архив. Возвращает код, а базы и токены, которые есть в папке, оставляет текущими
+  local skip n rc
   # shellcheck disable=SC2086
   systemctl stop $UNITS 2>/dev/null
-  tar xzf "$1" -C "$DIR" || { echo "❌ не удалось распаковать бэкап"; return 1; }
+  skip=$(mktemp) || return 1
+  python3 -c "$DATA_PY" keep "$1" "$DIR" "$KEEP" > "$skip" || { rm -f "$skip"; echo "❌ не удалось прочитать бэкап"; return 1; }
+  n=$(wc -l < "$skip")
+  chmod 644 "$skip"
+  as_bot tar xzf - --anchored --no-wildcards -X "$skip" -C "$DIR" < "$1"; rc=$?
+  rm -f "$skip"
+  [ "$rc" = 0 ] || { echo "❌ не удалось распаковать бэкап"; return 1; }
+  [ "$n" -eq 0 ] || echo "🔒 Базы, токены и настройки оставил текущими (файлов: $n)"
   if [ -n "$V" ] && [ -f "$DIR/requirements.txt" ]; then
-    "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" 2>&1 | tail -n 3
+    as_bot "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" 2>&1 | tail -n 3
   fi
 }
 
@@ -101,7 +180,7 @@ case "$cmd" in
   svc)
     act=${1:-}; unit=${2:-}
     in_list "$act" start stop restart || { echo "недопустимое действие"; exit 2; }
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2046
     in_list "$unit" $(ctl_units) || { echo "недопустимая служба"; exit 2; }
     systemctl "$act" "$unit" 2>&1; rc=$?
     sleep 1; echo "состояние: $(systemctl is-active "$unit")"; exit $rc
@@ -124,23 +203,28 @@ case "$cmd" in
     [[ $pid =~ ^[0-9]{1,8}$ ]] && [ "$pid" -gt 1 ] || { echo "недопустимый PID"; exit 2; }
     in_list "$sig" TERM KILL HUP INT || { echo "недопустимый сигнал"; exit 2; }
     [ "$(readlink /proc/"$pid"/exe 2>/dev/null)" = "/usr/lib/systemd/systemd" ] && { echo "это systemd, нельзя"; exit 2; }
-    logger -t srvbot-admin -- "kill -$sig $pid ($(tr '\0' ' ' < /proc/"$pid"/cmdline 2>/dev/null | head -c 200))"
+    logger -t srvbot-admin -- "kill -$sig $pid ($(cat /proc/"$pid"/comm 2>/dev/null))"
     kill -s "$sig" "$pid" && echo "сигнал $sig отправлен"
     ;;
 
   exec)
-    # команда приходит через stdin (не через аргументы — не видна в списке процессов)
+    # Текст команды идёт только через stdin: в аргументах и окружении его увидел бы любой пользователь (ps, systemctl show).
+    # Аргументы программ, которые она запустит, скрыть нельзя: «mysql -pПАРОЛЬ» в ps видно всегда.
     admin_allowed
     cwd=${1:-/root}
     [[ $cwd == /* && ${#cwd} -le 300 ]] || cwd=/root
     c=$(head -c 8192)
     [ -n "$c" ] || { echo "пустая команда"; exit 2; }
-    logger -t srvbot-exec -- "cwd=$cwd cmd=$c"
+    # в журнал — только имя программы: в самой команде может быть пароль, а набранный по ошибке PIN программой не является
+    prog=${c%%[[:space:]]*}
+    type -t -- "$prog" >/dev/null || prog="?"
+    logger -t srvbot-exec -- "cwd=$cwd program=$prog length=${#c}"
     # shellcheck disable=SC2016
-    systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec="$EXEC_TIMEOUT" \
-      -E HOME=/root -E TERM=dumb -E LANG=C.UTF-8 -E SRVBOT_CWD="$cwd" -E SRVBOT_CMD="$c" \
-      /bin/bash -c 'cd -- "$SRVBOT_CWD" 2>/dev/null || cd /root; eval "$SRVBOT_CMD"; rc=$?; printf "\n__SRVBOT__ %s %s\n" "$rc" "$PWD"' \
-      < /dev/null 2>&1 | head -c 400000
+    printf '%s' "$c" | systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec="$EXEC_TIMEOUT" \
+      -E HOME=/root -E TERM=dumb -E LANG=C.UTF-8 -E SRVBOT_CWD="$cwd" \
+      /bin/bash -c 'IFS= read -r -d "" __srvbot_cmd; exec < /dev/null; cd -- "$SRVBOT_CWD" 2>/dev/null || cd /root
+        eval "$__srvbot_cmd"; rc=$?; printf "\n__SRVBOT__ %s %s\n" "$rc" "$PWD"' \
+      2>&1 | head -c 400000
     ;;
 
   schedule)
@@ -212,7 +296,11 @@ case "$cmd" in
     outside_in /usr/local/sbin/srvctl _put "$1"
     ;;
   _put)
-    admin_allowed; valid_path "${1:-}"; p=$1; d=$(dirname -- "$p")
+    admin_allowed; valid_path "${1:-}"; p=$1
+    if [ -L "$p" ]; then   # пишем в настоящий файл, иначе mv заменил бы саму ссылку
+      p=$(realpath -e -- "$p" 2>/dev/null) || { echo "ссылка ведёт на несуществующий файл"; exit 2; }
+    fi
+    d=$(dirname -- "$p")
     [ -d "$d" ] || { echo "нет папки $d"; exit 2; }
     if [ -e "$p" ]; then
       [ -f "$p" ] || { echo "по этому пути не файл"; exit 2; }
@@ -229,14 +317,22 @@ case "$cmd" in
     ;;
   _rm)
     admin_allowed; valid_path "${1:-}"
-    p=$(realpath -m -- "$1")
+    # Раскрываем только папку: если последнее имя — ссылка, удалить надо её, а не файл, на который она ведёт
+    p=$1
+    while [[ $p == ?*/ ]]; do p=${p%/}; done
+    case "${p##*/}" in
+      ''|.|..) p=$(realpath -m -- "$p") ;;
+      *) d=$(realpath -m -- "$(dirname -- "$p")"); p=${d%/}/${p##*/} ;;
+    esac
     case "$p" in
-      /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/usr|/var|/tmp|\
+      /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/usr|/var|/tmp|/libx32|/var/run|/var/lock|\
       /boot/*|/proc/*|/sys/*|/dev/*|/etc/ssh|/etc/ssh/*|/etc/sudoers*|/etc/passwd|/etc/shadow|/etc/group|\
       /etc/fstab|/root/.ssh|/root/.ssh/*|/usr/local/sbin/srvctl|/etc/srvbot|/etc/srvbot/*)
         echo "это системный путь — удалять запрещено"; exit 2 ;;
     esac
-    if [ -d "$p" ] && [ ! -L "$p" ]; then
+    if [ -L "$p" ]; then
+      rm -f -- "$p" && echo "удалена только ссылка, файл или папка, куда она вела, на месте"
+    elif [ -d "$p" ]; then
       rmdir -- "$p" 2>/dev/null && echo "папка удалена" || { echo "папка не пуста — удали через терминал"; exit 2; }
     else
       rm -f -- "$p" && echo "удалено"
@@ -268,8 +364,8 @@ case "$cmd" in
     line=$(echo "$list" | grep -E "^\[ *$n\]")
     [ -n "$line" ] || { echo "нет правила $n"; exit 2; }
     sshrx='\] +(22(/tcp)?|OpenSSH)( \(v6\))? +(ALLOW|LIMIT)'
-    if echo "$line" | grep -qE "$sshrx"; then
-      if echo "$line" | grep -q '(v6)'; then cnt=$(echo "$list" | grep -E "$sshrx" | grep -c '(v6)')
+    if grep -qE "$sshrx" <<< "$line"; then
+      if grep -q '(v6)' <<< "$line"; then cnt=$(echo "$list" | grep -E "$sshrx" | grep -c '(v6)')
       else cnt=$(echo "$list" | grep -E "$sshrx" | grep -vc '(v6)'); fi
       [ "$cnt" -le 1 ] && { echo "это последнее правило, разрешающее SSH — не удаляю"; exit 2; }
     fi
@@ -327,7 +423,7 @@ case "$cmd" in
     fi
     ;;
   clean)
-    in_list "${1:-}" apt journal logs tmp autoremove docker || { echo "что чистить?"; exit 2; }
+    in_list "${1:-}" apt journal logs tmp autoremove || { echo "что чистить?"; exit 2; }
     outside /usr/local/sbin/srvctl _clean "$1"
     ;;
   _clean)
@@ -338,7 +434,6 @@ case "$cmd" in
       tmp)        find /tmp /var/tmp -xdev -type f -atime +7 -not -path '/tmp/systemd-private-*' -delete 2>/dev/null
                   echo "временные файлы старше 7 дней удалены" ;;
       autoremove) DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge 2>&1 | tail -n 3 ;;
-      docker)     docker system prune -f 2>&1 | tail -n 2 ;;
       *) exit 2 ;;
     esac
     ;;
@@ -350,20 +445,22 @@ case "$cmd" in
     ;;
   backups)
     deploy_target "${1:-}"
-    for f in $(ls -1t "$BK/$1"-*.tar.gz 2>/dev/null | head -n 5); do printf '%s\t%s\n' "$(basename "$f")" "$(stat -c %s "$f")"; done
+    for f in $(list_backups "$1" | head -n 5); do printf '%s\t%s\n' "$(basename "$f")" "$(stat -c %s "$f")"; done
     ;;
   rollback|_rollback)
     admin_allowed; deploy_target "${1:-}"
     [[ ${2:-} =~ ^$1-[0-9]{8}-[0-9]{6}\.tar\.gz$ && -f $BK/${2:-} ]] || { echo "нет такого бэкапа"; exit 2; }
     if [ "$cmd" = rollback ]; then outside /usr/local/sbin/srvctl _rollback "$1" "$2"; exit $?; fi
+    stop_units
+    make_backup "$1" || { echo "❌ копия текущей версии не удалась — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1; }
     echo "⏪ Восстанавливаю $2"
-    restore_backup "$BK/$2" || { echo "RESULT fail"; exit 1; }
+    restore_backup "$BK/$2" || { start_check >/dev/null; echo "RESULT fail"; exit 1; }
+    prune_backups "$1"   # только теперь: выбранная копия сама могла быть самой старой
     bad=$(start_check)
-    if [ -z "$bad" ]; then echo "✅ Работает: $UNITS"; echo "RESULT ok"; else echo "❌ Не запустилось:$bad"; echo "RESULT fail"; fi
+    if [ -z "$bad" ]; then echo "✅ Работает: $UNITS"; echo "RESULT ok"; else echo "❌ Не запустилось:$bad. То, что было до отката: $B"; echo "RESULT fail"; fi
     ;;
   _deploy)
     admin_allowed; deploy_target "${1:-}"; T=$1
-    mkdir -p -m 700 "$BK"
     W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
     head -c 104857600 > "$W/new.zip"
     SRC=$(python3 - "$W/new.zip" "$W/x" <<'PY'
@@ -395,47 +492,17 @@ PY
       for c in $CHECK; do [[ $c != *..* && -e $SRC/$c ]] && found=1; done
       [ -n "$found" ] || { echo "❌ архив не похож на этого бота (нет: $CHECK)"; echo "RESULT fail"; exit 1; }
     fi
-    B="$BK/$T-$(date +%Y%m%d-%H%M%S).tar.gz"
-    echo "📦 Бэкап текущей версии: $(basename "$B")"
-    tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
-      || { echo "❌ бэкап не удался — ничего не меняю"; echo "RESULT fail"; exit 1; }
-    chmod 600 "$B"
-    ls -1t "$BK/$T"-*.tar.gz | tail -n +6 | xargs -r rm -f
     oldreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
-    echo "⏹ Останавливаю: $UNITS"
-    # shellcheck disable=SC2086
-    systemctl stop $UNITS
-    python3 - "$SRC" "$DIR" <<'PY'
-import fnmatch, os, shutil, sys
-src, dst = sys.argv[1:3]
-SKIP = {".venv", "venv", "env", "__pycache__", ".git", "build", "__MACOSX"}
-KEEP = [".env", "*.env", "*.db", "*.sqlite", "*.sqlite3", "*.session", "*.pem", "*.key", "data/*", "config/*.json"]
-n = kept = 0
-for root, dirs, files in os.walk(src):
-    dirs[:] = [d for d in dirs if d not in SKIP]
-    for f in files:
-        rel = os.path.relpath(os.path.join(root, f), src)
-        target = os.path.join(dst, rel)
-        if os.path.exists(target) and any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(f, p) for p in KEEP):
-            print("🔒 оставил твой:", rel)
-            kept += 1
-            continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        sp = os.path.join(root, f)
-        old = os.stat(target).st_mode & 0o7777 if os.path.exists(target) else None
-        if os.path.islink(target):
-            os.unlink(target)
-            old = None
-        shutil.copyfile(sp, target)
-        os.chmod(target, (old | (os.stat(sp).st_mode & 0o111)) if old is not None else os.stat(sp).st_mode & 0o777)
-        n += 1
-print(f"📄 Обновлено файлов: {n}, сохранено твоих: {kept}")
-PY
+    stop_units
+    make_backup "$T" || { echo "❌ бэкап не удался — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1; }
+    prune_backups "$T"
+    if [ -n "$B_USER" ]; then chmod 711 "$W"; chown -R "$B_USER" "$W/x"; fi
     fail=""
+    as_bot python3 -c "$DATA_PY" copy "$SRC" "$DIR" "$KEEP" || { echo "❌ не удалось заменить файлы"; fail=1; }
     newreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
-    if [ -n "$V" ] && [ -f "$DIR/requirements.txt" ] && [ "$oldreq" != "$newreq" ]; then
+    if [ -z "$fail" ] && [ -n "$V" ] && [ -f "$DIR/requirements.txt" ] && [ "$oldreq" != "$newreq" ]; then
       echo "📚 requirements.txt изменился — ставлю зависимости"
-      "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" > "$W/pip.log" 2>&1 \
+      as_bot "$V/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements.txt" > "$W/pip.log" 2>&1 \
         || { tail -n 8 "$W/pip.log"; fail=1; }
     fi
     if [ -z "$fail" ]; then
@@ -446,9 +513,10 @@ PY
       for u in $bad; do journalctl -u "$u" -n 8 --no-pager -o cat; done
     fi
     echo "⏪ Откатываю на $(basename "$B")"
-    restore_backup "$B"
+    restore_backup "$B" || { start_check >/dev/null; echo "RESULT fail"; exit 1; }
     bad=$(start_check)
-    if [ -z "$bad" ]; then echo "RESULT rolledback"; else echo "RESULT fail"; fi
+    if [ -z "$bad" ]; then echo "RESULT rolledback"
+    else echo "❌ Не запустилось:$bad. Полная копия вместе с базой: $B"; echo "RESULT fail"; fi
     ;;
 
   audit)
@@ -466,10 +534,10 @@ PY
     mat=$(v maxauthtries)
     if [ -n "$mat" ] && [ "$mat" -le 3 ]; then chk ok "SSH: MaxAuthTries $mat"
     else chk warn "SSH: MaxAuthTries ${mat:-?} (лучше 3)"; fi
-    if ufw status | grep -q "Status: active"; then chk ok "Фаервол ufw включён"
+    if grep -q "Status: active" <<< "$(ufw status)"; then chk ok "Фаервол ufw включён"
     else chk warn "Фаервол ufw выключен"; fi
     if [ -n "$PANEL_PORT" ]; then
-      if ufw status | grep -qE "^${PANEL_PORT}(/tcp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere"; then
+      if grep -qE "^${PANEL_PORT}(/tcp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere" <<< "$(ufw status)"; then
         chk warn "Веб-панель (порт $PANEL_PORT) открыта всему интернету"
       else chk ok "Веб-панель (порт $PANEL_PORT) не открыта всем"; fi
     fi
@@ -498,7 +566,7 @@ PY
     done
     if grep -qsx 'ALLOW_ADMIN=1' "$POLICY"; then chk info "Терминал в боте включён (под PIN)"; fi
     if command -v docker >/dev/null && [ -n "$(docker ps -q 2>/dev/null)" ]; then
-      if docker ps --format '{{.Ports}}' | grep -qE '0\.0\.0\.0:|\[::\]:|:::'; then
+      if grep -qE '0\.0\.0\.0:|\[::\]:|:::' <<< "$(docker ps --format '{{.Ports}}')"; then
         chk warn "Docker публикует порты наружу (в обход ufw)"
       else chk ok "Docker не публикует порты наружу"; fi
     fi

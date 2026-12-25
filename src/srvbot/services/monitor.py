@@ -12,7 +12,7 @@ from ..state import SET, STATE, save_state
 from ..text import esc, to_int
 from ..tg import bot, kb, notify, rk, safe
 from .caches import APT, AUDIT, reboot_needed, update_summary
-from .metrics import M
+from .metrics import M, disks
 from .report import daily_report
 from .ssh_log import ssh_backfill, ssh_follow
 from .systemd import ICON, units_show
@@ -34,8 +34,11 @@ def flag(key, bad, good, bad_msg, good_msg):
 
 
 def check_resources():
-    dp = psutil.disk_usage("/").percent
-    flag("disk", dp >= DISK_ALERT, dp < DISK_ALERT - 5, f"<b>Диск заполнен на {dp:.0f}%</b>", f"Диск: {dp:.0f}%")
+    for mount, u in disks():
+        dp, key, name = u.percent, "disk", "Диск"
+        if mount != "/":
+            key, name = f"disk:{mount}", f"Диск {esc(mount)}"
+        flag(key, dp >= DISK_ALERT, dp < DISK_ALERT - 5, f"<b>{name} заполнен на {dp:.0f}%</b>", f"{name}: {dp:.0f}%")
     flag("mem", M.mem >= MEM_ALERT, M.mem < MEM_ALERT - 10, f"<b>Память занята на {M.mem:.0f}%</b>",
          f"Память: {M.mem:.0f}%")
     cpus = psutil.cpu_count() or 1

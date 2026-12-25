@@ -43,7 +43,7 @@ def test_modes(host):
     read = {"host_status", "service_status", "list_dir", "read_file", "search"}
     assert set(mcp.tools_for(host())) == read
     assert set(mcp.tools_for(host(logs="1"))) == read | {"service_logs"}
-    assert set(mcp.tools_for(host("full"))) == read | {"write_file", "run_command"}
+    assert set(mcp.tools_for(host("full"))) == read | {"write_file", "edit_file", "run_command"}
     assert set(mcp.tools_for(host("full", admin="0"))) == read      # общий рубильник сильнее режима
     assert mcp.tools_for(host("мусор")) == {} and mcp.load_conf(host.root / "нет")["mode"] == "off"
 
@@ -96,6 +96,59 @@ def test_write_keeps_previous_version(host):
     text, bad = call(host("full"), "write_file", path=str(path), content="port = 81\n")
     assert not bad and path.read_text() == "port = 81\n" and "port = 80" in (host.dir / "app.conf.mcp-bak").read_text()
     assert call(host("full"), "write_file", path=str(host.root / "new.txt"), content="x")[1]
+
+
+def test_hidden_password_is_never_overwritten(host):
+    """ИИ видит [скрыто] вместо пароля и не должен записать это слово в файл."""
+    path = host.dir / "app.conf"
+    before = path.read_bytes()
+    seen = call(host("full"), "read_file", path=str(path))[0].split("\n", 1)[1]
+    assert "[скрыто]" in seen
+    for tool, args in (("write_file", {"content": seen.replace("80", "81")}),
+                       ("edit_file", {"old": "port = 80", "new": "port = 81\npassword = [Скрыт токен]"})):
+        text, bad = call(host("full"), tool, path=str(path), **args)
+        assert bad and "edit_file" in text and path.read_bytes() == before
+    assert call(host("full"), "run_command", command="echo 'password = [скрыто]' > app.conf")[1]
+    text, bad = call(host("full"), "edit_file", path=str(path), old="port = 80", new="port = 81")
+    assert not bad and path.read_bytes() == before.replace(b"80", b"81") and "hunter22" not in text
+    assert (host.dir / "app.conf.mcp-bak").read_bytes() == before
+
+
+@pytest.mark.parametrize("line", [
+    "Authorization: Bearer hunter22.x", '{"password": "ab\\"hunter22"}', "password = ab;hunter22", "DB_PASS=hunter22", "pwd='a hunter22'",
+    "client-secret-v2: hunter22", "AWS_SECRET_ACCESS_KEY=hunter22", "MY_TOKEN=hunter22"])
+def test_secrets_are_hidden(line):
+    assert "hunter22" not in mcp.hide_secrets(line) and "[скрыто]" in mcp.hide_secrets(line)
+
+
+def test_hiding_secrets_is_fast_on_huge_lines():
+    t = time.monotonic()
+    for s in ("a", "a-", "a.", "token"):
+        mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
+    assert time.monotonic() - t < 15
+
+
+def test_file_that_talks_about_marks_can_be_written(host):
+    path = host.dir / "doc.txt"
+    path.write_text("метка [скрыто] в описании\n", encoding="utf-8")
+    assert not call(host("full"), "write_file", path=str(path), content="новое: [скрыто]\n")[1]
+
+
+def test_edit_file(host):
+    path = host.dir / "a.txt"
+    path.write_bytes("раз\r\nдва\r\nдва\r\nsecret = qwerty99\r\n".encode())
+
+    def edit(old, new="x", p=path):
+        return call(host("full"), "edit_file", path=str(p), old=old, new=new)
+    assert "несколько раз" in edit("два")[0]
+    # угаданный и неугаданный пароль дают одинаковый ответ
+    assert edit("qwerty99") == edit("qwerty00") and edit("secret = qwe")[1] and edit("")[1]
+    assert not edit("раз\nдва", "три\nчетыре")[1]
+    assert path.read_bytes() == "три\r\nчетыре\r\nдва\r\nsecret = qwerty99\r\n".encode()
+    assert "вне разрешённых" in edit("чужое", p=host.root / "outside.txt")[0]
+    assert "секреты" in edit("TOKEN", p=host.dir / ".env")[0]
+    path.write_bytes(b"\xff\xfe abc")
+    assert "UTF-8" in edit("abc")[0]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="нужен Linux")
@@ -191,6 +244,16 @@ def test_changes_need_approval_and_pin(user, linked, scripted, monkeypatch, allo
         user.click("Нет")
     until(lambda: any("готово" in t for t, _ in user.bot.sent))
     assert ("81" in path.read_text()) is allow
+
+
+def test_edit_is_shown_completely(user, linked, scripted, monkeypatch):
+    linked("full")
+    scripted(wants("edit_file", path=str(linked.dir / "app.conf"), old="port = 80", new="port = 81"), message("готово"))
+    monkeypatch.setattr("srvbot.routes.ai.APPROVE_WAIT", 0)   # никто не нажал — значит нет
+    user.say("/ai поменяй порт")
+    asked = next(t for t, _ in user.bot.sent if "Разрешить?" in t)
+    assert "изменить файл" in asked and "port = 80" in asked and "port = 81" in asked
+    assert "80" in (linked.dir / "app.conf").read_text()
 
 
 def test_loop_is_limited(user, linked, scripted):

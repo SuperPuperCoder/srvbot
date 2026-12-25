@@ -8,7 +8,7 @@ from srvbot import config, shell, state, text, tg
 
 
 @pytest.mark.parametrize("raw, want", [
-    ("https://smertapi.top/v1", "https://smertapi.top"), ("https://a.b/v1/", "https://a.b"), ("https://a.b/x", "https://a.b/x"),
+    ("https://api.example.com/v1", "https://api.example.com"), ("", ""), ("https://a.b/v1/", "https://a.b"), ("https://a.b/x", "https://a.b/x"),
     ("http://localhost:8080/v1", "http://localhost:8080"), ("http://a.b/v1", ""), ("a.b", ""), ("https://", ""),
     ("https://u:p@a.b/v1", ""), ("https://[bad", ""), ("ftp://a.b", "")])
 def test_ai_url(raw, want):

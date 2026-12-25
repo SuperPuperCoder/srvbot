@@ -59,6 +59,8 @@ def parse_units(raw):
 
 def parse_ai_url(raw):
     """Адрес API без хвоста /v1: SDK добавляет /v1/messages сам. Плохой адрес → "" (ИИ выключен)."""
+    if not raw:
+        return ""
     url = raw.rstrip("/")
     try:
         u = urlsplit(url)
@@ -132,7 +134,9 @@ TG_IPV6 = env_str("TG_IPV6", "auto").lower()
 
 AI_DEFAULT_MODEL = "claude-sonnet-5-5"
 AI_KEY = parse_ai_key(env_str("AI_API_KEY"))
-AI_URL = parse_ai_url(env_str("AI_BASE_URL", "https://smertapi.top/v1"))
+AI_URL = parse_ai_url(env_str("AI_BASE_URL"))
+if AI_KEY and not AI_URL:
+    log.warning("AI_BASE_URL не задан или неверный — ИИ выключен, настрой: bash inst.sh ai")
 AI_MODEL = parse_ai_model(env_str("AI_MODEL", AI_DEFAULT_MODEL), AI_DEFAULT_MODEL)
 AI_TIMEOUT = env_int("AI_TIMEOUT", 180, 5, 600)
 

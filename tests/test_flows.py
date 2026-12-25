@@ -135,6 +135,13 @@ def test_deploy_flow(user, calls, monkeypatch):
     assert "откатил назад" in user.click("Да")
 
 
+def test_docker_cleanup_needs_pin(user, calls):
+    """Она удаляет остановленные контейнеры, поэтому обычной чисткой быть не может."""
+    calls.reply["cleaninfo"] = (0, "apt|1\ndocker|Images: 1GB")
+    user.press("maint")
+    assert "PIN" in user.click("Мусор Docker") and ("clean", "docker") not in calls
+
+
 def test_terminal(user, calls, monkeypatch):
     class Now:   # поток выполняется сразу
         def __init__(self, target, args, daemon):

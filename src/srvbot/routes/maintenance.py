@@ -15,7 +15,6 @@ CLEAN = {
     "logs": ("🗂 Старые логи", "архивы логов *.gz, *.1 в /var/log"),
     "tmp": ("🧽 Временные", "файлы в /tmp и /var/tmp старше 7 дней"),
     "autoremove": ("📦 Ненужные пакеты", "apt autoremove: старые ядра и забытые зависимости"),
-    "docker": ("🐳 Мусор Docker", "остановленные контейнеры, неиспользуемые сети и образы без тегов"),
 }
 
 
@@ -36,8 +35,10 @@ def maint_screen(msg):
         lines.append(f"🐳 Docker можно освободить: {esc(info['docker'].replace(';', ', ') or '—')}")
     if reboot_needed():
         lines.append("\n🔁 Ждёт перезагрузки — после неё старые ядра можно будет удалить через «Ненужные пакеты».")
-    keys = [k for k in CLEAN if k != "docker" or "docker" in info]
-    rows = [[(CLEAN[k][0], f"cl:{k}") for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
+    buttons = [(title, f"cl:{k}") for k, (title, _) in CLEAN.items()]
+    if "docker" in info:
+        buttons.append(("🐳 Мусор Docker 🔒", "dock:prune"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     rows += [[("📊 Что занимает место", f"fs:{rk('/')}")], [("🔄", "maint"), BACK]]
     show(msg, "🧹 <b>Очистка и обслуживание</b>\n\n" + "\n".join(lines), kb(rows))
 

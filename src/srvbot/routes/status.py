@@ -5,7 +5,7 @@ import time
 import psutil
 
 from ..router import command, route
-from ..services.metrics import HIST, IFACE, M
+from ..services.metrics import HIST, IFACE, M, disks
 from ..services.report import daily_report, status_text
 from ..text import esc, fmt_td, human, pbar, rate, spark
 from ..tg import BACK, kb, send
@@ -23,16 +23,8 @@ def monitor_text(hours):
     if sw.total:
         lines.append(f"<code>swap {pbar(sw.percent)} {sw.percent:4.0f}%</code> {human(sw.used)} / {human(sw.total)}")
     lines.append("\n<b>Диски</b>")
-    seen = set()
-    for p in psutil.disk_partitions(all=False):
-        if p.fstype in ("squashfs", "tmpfs", "overlay") or p.device in seen:
-            continue
-        seen.add(p.device)
-        try:
-            u = psutil.disk_usage(p.mountpoint)
-        except OSError:
-            continue
-        lines.append(f"<code>{esc(p.mountpoint[:10]):<10} {pbar(u.percent)} {u.percent:4.0f}%</code> "
+    for mount, u in disks():
+        lines.append(f"<code>{esc(mount[:10]):<10} {pbar(u.percent)} {u.percent:4.0f}%</code> "
                      f"{human(u.used)} / {human(u.total)}")
     lines.append(f"Диск I/O: чтение {human(M.dr)}/с · запись {human(M.dw)}/с")
     lines.append(f"\n<b>Сеть</b> ({esc(IFACE or 'все')}): ⬇️ {rate(M.rx)} ⬆️ {rate(M.tx)}")

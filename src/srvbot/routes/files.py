@@ -152,7 +152,7 @@ def file_edit(ctx, path):
 
 @route("fr", PATH, pin=True)
 def file_remove(ctx, path):
-    ctx.show(f"🗑 Удалить <code>{esc(path)}</code>?\nВосстановить будет нельзя.",
+    ctx.show(f"🗑 Удалить <code>{esc(path)}</code>?\nВосстановить будет нельзя. Если это ссылка, удалится только она.",
              confirm_kb(("frm", path), f"ff:{rk(path)}"))
 
 

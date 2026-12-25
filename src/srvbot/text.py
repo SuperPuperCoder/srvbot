@@ -6,6 +6,7 @@ import time
 esc = html.escape
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
+
 def pre(text, limit=3500):
     if len(text) > limit:
         text = "…\n" + text[-limit:]
@@ -41,6 +42,7 @@ def pbar(p, w=10):
 
 
 BARS = "▁▂▃▄▅▆▇█"
+
 
 def spark(vals, width=24, top=None):
     if not vals:

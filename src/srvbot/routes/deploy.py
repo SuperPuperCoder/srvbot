@@ -71,7 +71,7 @@ def deploy_run(msg, uid, a):
     text = (out.decode("utf-8", "replace") + ("\n" + err if err else "")).strip()
     res = re.findall(r"^RESULT (\w+)", text, re.M)
     res = res[-1] if res else "fail"
-    body = "\n".join(l for l in text.splitlines() if not l.startswith("RESULT "))
+    body = "\n".join(line for line in text.splitlines() if not line.startswith("RESULT "))
     head = {"ok": "✅ <b>Готово</b>", "rolledback": "⏪ <b>Новая версия не запустилась — откатил назад</b>, бот работает "
                                                     "на прежней версии"}.get(res, "❌ <b>Не получилось</b>")
     log.info("deploy %s %s → %s", kind, t, res)
@@ -99,7 +99,7 @@ def new_version(ctx, name):
 @route("dpr", BOT, BACKUP, pin=True)
 def ask_rollback(ctx, name, backup):
     ctx.show(f"⏪ Откатить <b>{esc(DEPLOY[name])}</b> к версии <code>{esc(backup)}</code>?\n"
-             "Текущие файлы бота заменятся файлами из бэкапа.", confirm_kb(("rollback", name, backup), f"dpb:{name}"))
+             "Вернётся код. Базы, .env, токены и config/*.json останутся текущими. Перед откатом сохраню полную копию того, что есть.", confirm_kb(("rollback", name, backup), f"dpb:{name}"))
 
 
 @on_input("deploy", pin=True, file=True)

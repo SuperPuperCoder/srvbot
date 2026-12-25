@@ -61,7 +61,7 @@ def test_deploy_config_is_validated(text):
 def test_no_secrets_in_repo():
     files = subprocess.run([GIT, "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, capture_output=True,
                            text=True, encoding="utf-8").stdout.split("\0")
-    rx = re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b|\bsk-[A-Za-z0-9_-]{20,}|smertapi-[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{30,}"
+    rx = re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b|\bsk-[A-Za-z0-9_-]{20,}|\b[a-z]+api-[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{30,}"
                     r"|scrypt:[0-9a-f]{32}:[0-9a-f]{64}|BEGIN [A-Z ]*PRIVATE KEY")
     for name in filter(None, files):
         p = ROOT / name
@@ -104,7 +104,7 @@ HARNESS = r'''
 set -euo pipefail
 cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCTL=$1/sbin/srvctl#" \
   -e "s#^readonly AUTOUPD=.*#AUTOUPD=$1/sbin/vps-autoupdate.sh#" -e "s#^readonly UNIT_DIR=.*#UNIT_DIR=$1/units#" \
-  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e '/^main "\$@"/d' inst.sh > lib.sh
+  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e '/^main "\$@"/d' inst.sh > lib.sh
 mkdir -p app sbin units
 . ./lib.sh
 chown() { :; }; systemctl() { :; }; wait_active() { return 0; }
@@ -133,6 +133,25 @@ yes [ "$(ver)" = 3.3 ]; no [ -e app/src ]; yes [ "$(cat sbin/srvctl)" = old ]
 yes grep -q 'app/bot.py' $UNIT; no grep -q PYTHONPATH $UNIT
 # и снова вперёд, из бэкапа пакета
 restore_from "$NEW"; yes [ "$(ver)" = "$NEW_VER" ]; no payload_differs
+# служба бота: без USER файл прежний (боты не перезапустятся), с USER — от этого пользователя
+mkdir -p bots.d opt/demo
+printf 'DIR="/%s"\nUNITS="demo-bot"\nENTRY="run.sh"\n' opt/demo > bots.d/demo.conf
+id() { [ "$1" != nobody-here ]; }
+BOT_UNITS=()
+bot_load demo; yes [ -z "$B_USER" ]
+bot_load() { B_TITLE=demo B_DIR=$PWD/opt/demo B_UNITS=(demo-bot) B_ENTRY=(run.sh) B_LEGACY="" B_PRESTOP="" B_USER=$BOT_OWNER; }
+own() { BOT_OWNER=$1; setup_bot_units demo; }
+own ""; no grep -q '^User=' units/demo-bot.service; yes grep -qx 'Type=simple' units/demo-bot.service
+yes [ "$(grep -A1 '^Type=simple' units/demo-bot.service | tail -1)" = "WorkingDirectory=$PWD/opt/demo" ]
+own bot-demo; yes grep -qx 'User=bot-demo' units/demo-bot.service
+rm units/demo-bot.service; own nobody-here; no [ -e units/demo-bot.service ]
+# кого предложит мастер
+useradd() { :; }; runuser() { return 0; }
+stat() { echo "$OWNER"; }
+who() { OWNER=$1; ask_bot_user "$2" demo <<< "${3:-}" >/dev/null; echo "${BOT_USER:-root}"; }
+yes [ "$(who root /opt/demo)" = bot-demo ]; yes [ "$(who alice /opt/demo)" = alice ]
+yes [ "$(who root /root/demo)" = root ]; yes [ "$(who root /opt)" = root ]; yes [ "$(who root /opt/demo root)" = root ]
+no eval "(who root /opt/demo srvbot) 2>/dev/null"; no eval "(who root /opt someone) 2>/dev/null"
 echo ALL-OK
 '''
 

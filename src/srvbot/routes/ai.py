@@ -93,7 +93,13 @@ def ask_approval(cid, name, args):
     n, item = secrets.token_hex(6), {"done": threading.Event(), "ok": False}
     _approvals[n] = item
     rows = [[("✅ Да", f"ai:ok:{n}"), ("❌ Нет", f"ai:no:{n}")]]
-    body = [args.get("command", "")] if name == "run_command" else [str(args.get("path", "")), str(args.get("content", ""))]
+    if name == "run_command":
+        title, body = "выполнить команду", [args.get("command", "")]
+    elif name == "edit_file":
+        title = "изменить файл"
+        body = [args.get("path", ""), "", "➖ было:", args.get("old", ""), "", "➕ станет:", args.get("new", "")]
+    else:
+        title, body = "записать файл", [args.get("path", ""), args.get("content", "")]
     try:
         text = "\n".join(map(str, body)) or "(пусто)"
         # целиком: обрезанный хвост нельзя было бы проверить; &, < и кавычки в HTML длиннее, для них режем мельче
@@ -103,7 +109,7 @@ def ask_approval(cid, name, args):
             return False
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
-            send(cid, ("✋ <b>ИИ хочет " + ("выполнить команду" if name == "run_command" else "записать файл") + "</b>\n" if i == 0 else "")
+            send(cid, (f"✋ <b>ИИ хочет {title}</b>\n" if i == 0 else "")
                  + f"<pre>{esc(part)}</pre>" + ("\nРазрешить?" if last else ""), kb(rows) if last else None)
         item["done"].wait(APPROVE_WAIT)
         return item["ok"]

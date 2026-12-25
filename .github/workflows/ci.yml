@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash -n inst.sh && bash -n scripts/srvctl && bash -n scripts/vps-autoupdate.sh
+      - run: shellcheck --version && shellcheck -S warning inst.sh scripts/srvctl scripts/vps-autoupdate.sh
       - run: python3 scripts/build.py --out dist/bot.zip
       - run: cp inst.sh dist/
       - uses: actions/upload-artifact@v7

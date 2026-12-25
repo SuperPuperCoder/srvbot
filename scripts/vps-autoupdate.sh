@@ -8,23 +8,25 @@ set -uo pipefail
 LOG=/var/log/vps-autoupdate.log
 SUMMARY=/var/lib/vps-autoupdate/last-run.txt
 BOTS_D=/etc/srvbot/bots.d   # реестр ботов (ведёт inst.sh)
-# Список: "имя|папка|не обновлять|модуль для тестового import|службы для перезапуска".
+# Список: "имя|папка|не обновлять|модуль для тестового import|службы для перезапуска|пользователь (пусто — root)".
 # srvbot — всегда; остальные боты — из реестра (поля DIR, LIB="пакет:модуль", RESTART/UNITS).
-BOTS=("srvbot|/opt/srvbot|pyTelegramBotAPI anthropic|telebot|srvbot")
+BOTS=("srvbot|/opt/srvbot|pyTelegramBotAPI anthropic|telebot|srvbot|")
 load_registry() {
-  local f id line rx='^(DIR|UNITS|LIB|RESTART)="([^"]*)"'
+  local f id line rx='^(DIR|UNITS|LIB|RESTART|USER)="([^"]*)"'
   for f in "$BOTS_D"/*.conf; do
     [ -f "$f" ] || continue
     id=$(basename "$f" .conf)
     [[ $id =~ ^[a-z0-9_-]{1,16}$ ]] || continue
-    local DIR="" UNITS="" LIB="" RESTART=""
+    local DIR="" UNITS="" LIB="" RESTART="" USER=""
     while IFS= read -r line || [ -n "$line" ]; do
       [[ $line =~ $rx ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
     done < "$f"
     [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ && $DIR != *..* ]] || continue
     [[ ${LIB%%:*} =~ ^[A-Za-z0-9_.-]*$ && ${LIB#*:} =~ ^[A-Za-z0-9_.]*$ ]] || LIB=""
     [[ "${RESTART:-$UNITS}" =~ ^[A-Za-z0-9_.\ -]*$ ]] || continue
-    BOTS+=("$id|$DIR|${LIB%%:*}|${LIB#*:}|${RESTART:-$UNITS}")
+    [[ -z $USER || $USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || continue
+    [ "$USER" = root ] && USER=""
+    BOTS+=("$id|$DIR|${LIB%%:*}|${LIB#*:}|${RESTART:-$UNITS}|$USER")
   done
   return 0
 }
@@ -41,8 +43,9 @@ log() { local l; l="$(date '+%F %T') $*"; echo "$l" >> "$LOG"; echo "$l" >> "$SU
 exec 9>/run/vps-autoupdate.lock
 flock -n 9 || { echo "уже запущен"; exit 0; }
 
-touch "$LOG"; chmod 600 "$LOG"
+touch "$LOG"
 [ "$(stat -c %s "$LOG")" -gt 5000000 ] && tail -n 3000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+chmod 600 "$LOG"   # после обрезки: новый файл создаётся с обычными правами
 
 log "==================== старт ===================="
 
@@ -65,9 +68,10 @@ find_venv() {
   for v in "$1/.venv" "$1/venv" "$1/env"; do [ -x "$v/bin/python" ] && { echo "$v"; return; }; done
 }
 
-osv_check() {  # $1 python, $2 имя
-  local out l
-  out=$("$1" - "$2" 2>/dev/null <<'PY'
+osv_check() {  # $1 имя, дальше — команда запуска python
+  local out l name=$1
+  shift
+  out=$("$@" - "$name" 2>/dev/null <<'PY'
 import json, sys, urllib.request, importlib.metadata as m
 name = sys.argv[1]
 pk = sorted({(d.metadata["Name"], d.version) for d in m.distributions()})
@@ -82,25 +86,27 @@ for n, v, ids in bad:
 if not bad:
     print(f"{name}: известных уязвимостей в библиотеках нет")
 PY
-) || { log "$2: проверка уязвимостей не удалась (нет сети?)"; return; }
+) || { log "$name: проверка уязвимостей не удалась (нет сети?)"; return; }
   while IFS= read -r l; do [ -n "$l" ] && log "$l"; done <<< "$out"
 }
 
 update_bot() {
-  local name dir hold imp units u venv py snap cons outdated pkgs p h skip changed=0
-  IFS='|' read -r name dir hold imp units <<< "$1"
+  local name dir hold imp units user u venv py snap cons outdated pkgs p h skip changed=0
+  IFS='|' read -r name dir hold imp units user <<< "$1"
   [ -d "$dir" ] || return
   venv=$(find_venv "$dir")
   [ -z "$venv" ] && { log "$name: venv не найден, пропускаю"; return; }
-  py="$venv/bin/python"
+  py=("$venv/bin/python")
+  # venv принадлежит боту: от root его код запускать нельзя
+  [ -n "$user" ] && py=(runuser -u "$user" -- env HOME="$dir" "$venv/bin/python")
 
-  snap="$dir/.pip-snapshot-before-update.txt"
-  "$py" -m pip freeze > "$snap" 2>> "$LOG" || { log "$name: ОШИБКА pip freeze, пропускаю"; return; }
-  chmod 600 "$snap"
-  "$py" -m pip install -q --disable-pip-version-check -U pip >> "$LOG" 2>&1
+  snap="$(dirname "$SUMMARY")/$name.pip-snapshot.txt"   # не в папке бота: там на это имя могли подложить ссылку
+  "${py[@]}" -m pip freeze > "$snap" 2>> "$LOG" || { log "$name: ОШИБКА pip freeze, пропускаю"; return; }
+  chmod 644 "$snap"
+  "${py[@]}" -m pip install -q --disable-pip-version-check -U pip >> "$LOG" 2>&1
 
-  outdated=$("$py" -m pip list --outdated --format=json --disable-pip-version-check 2>/dev/null |
-             "$py" -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)))' 2>/dev/null)
+  outdated=$("${py[@]}" -m pip list --outdated --format=json --disable-pip-version-check 2>/dev/null |
+             "${py[@]}" -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)))' 2>/dev/null)
   pkgs=""
   for p in $outdated; do
     skip=0
@@ -111,23 +117,23 @@ update_bot() {
   if [ -z "$pkgs" ]; then
     log "$name: библиотеки актуальны"
   else
-    cons=$(mktemp)
+    cons=$(mktemp); chmod 644 "$cons"
     for h in $hold; do grep -i "^$h==" "$snap" >> "$cons"; done
     # shellcheck disable=SC2086
-    if "$py" -m pip install -q --disable-pip-version-check -U -c "$cons" $pkgs >> "$LOG" 2>&1 \
-       && "$py" -m pip check >> "$LOG" 2>&1 \
-       && { [ -z "$imp" ] || (cd "$dir" && "$py" -c "import $imp") >> "$LOG" 2>&1; }; then
+    if "${py[@]}" -m pip install -q --disable-pip-version-check -U -c "$cons" $pkgs >> "$LOG" 2>&1 \
+       && "${py[@]}" -m pip check >> "$LOG" 2>&1 \
+       && { [ -z "$imp" ] || (cd "$dir" && "${py[@]}" -c "import $imp") >> "$LOG" 2>&1; }; then
       log "$name: обновлено:$pkgs"
       changed=1
     else
       log "$name: ОШИБКА после обновления, откатываю"
-      if "$py" -m pip install -q --disable-pip-version-check -r "$snap" >> "$LOG" 2>&1; then log "$name: откат выполнен"
-      else log "$name: ОТКАТ НЕ УДАЛСЯ, вручную: $py -m pip install -r $snap"; fi
+      if "${py[@]}" -m pip install -q --disable-pip-version-check -r "$snap" >> "$LOG" 2>&1; then log "$name: откат выполнен"
+      else log "$name: ОТКАТ НЕ УДАЛСЯ, вручную: ${py[*]} -m pip install -r $snap"; fi
     fi
     rm -f "$cons"
   fi
 
-  osv_check "$py" "$name"
+  osv_check "$name" "${py[@]}"
 
   [ "$changed" = 1 ] || return 0
   for u in $units; do
