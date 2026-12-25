@@ -100,9 +100,8 @@ def ask_approval(cid, name, args):
         title, body = "записать файл", [args.get("path", ""), args.get("content", "")]
     try:
         text = visible("\n".join(map(str, body))) or "(пусто)"
-        # целиком: обрезанный хвост нельзя было бы проверить; &, < и кавычки в HTML длиннее, для них режем мельче
-        parts = chunks(text, 3000 if len(esc(text)) < len(text) * 1.2 else 600)
-        if len(parts) > 6 or any(len(esc(p)) > 3800 for p in parts):
+        parts = chunks(text)   # целиком: обрезанный хвост нельзя было бы проверить
+        if len(parts) > 6:
             send(cid, "⚠️ ИИ хотел записать слишком большой файл, я отказал: проверить его в чате нельзя.")
             return False
         for i, part in enumerate(parts):

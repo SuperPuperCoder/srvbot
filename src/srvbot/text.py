@@ -8,9 +8,17 @@ esc = html.escape
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
+def fits(text, limit=3500):
+    """Влезет ли текст в сообщение: считаем после esc(), иначе лишнее отрезалось бы вместе с тегами."""
+    return len(esc(text)) <= limit
+
+
 def pre(text, limit=3500):
-    if len(text) > limit:
-        text = "…\n" + text[-limit:]
+    if not fits(text, limit):
+        text = text[-limit:]
+        while not fits(text, limit):   # знак «<» занимает четыре места
+            text = text[(len(esc(text)) - limit + 5) // 6:]
+        text = "…\n" + text
     return f"<pre>{esc(text)}</pre>"
 
 
@@ -100,11 +108,14 @@ def plain(text):
 
 
 def chunks(text, size=3500):
-    """Режет длинный текст на части для Telegram, по возможности по переводам строк."""
+    """Режет длинный текст на части для Telegram, по возможности по переводам строк. size — длина после esc()."""
     out = []
-    while len(text) > size:
-        i = text.rfind("\n", size // 2, size)
-        i = size if i < 0 else i
+    while not fits(text, size):
+        top = size
+        while not fits(text[:top], size):
+            top -= (len(esc(text[:top])) - size + 5) // 6
+        i = text.rfind("\n", top // 2, top)
+        i = top if i < 0 else i
         out.append(text[:i])
         text = text[i:].lstrip("\n")
     if text:

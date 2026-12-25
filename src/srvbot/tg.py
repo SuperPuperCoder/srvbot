@@ -177,9 +177,10 @@ def show(msg, text, markup=None):
 
 
 def send_file(cid, data, name, caption=""):
+    """Подпись — обычный текст: имя файла с «<» Telegram принял бы за разметку. Пустой файл он не принимает."""
     f = io.BytesIO(data if isinstance(data, bytes) else data.encode("utf-8"))
     try:
-        bot.send_document(cid, types.InputFile(f, file_name=name), caption=caption)
+        bot.send_document(cid, types.InputFile(f, file_name=name), caption=caption[:1000], parse_mode="")
     except (AttributeError, TypeError):
         f.name = name
-        bot.send_document(cid, f, caption=caption)
+        bot.send_document(cid, f, caption=caption[:1000], parse_mode="")

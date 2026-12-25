@@ -15,6 +15,9 @@ rule() { ufw status numbered | sed -nE "s/^\[ *$1\] +//p" | tr -s ' ' | sed 's/ 
 is() { if [ "$1" = "$2" ]; then echo "ok   $1"; else echo "FAIL «$1», ждали «$2»"; fails=$((fails + 1)); fi; }
 
 command -v ufw >/dev/null || { apt-get update -qq && apt-get install -y -qq ufw >/dev/null; }
+# Без IPv6 у правила нет второй половины, и удаляется оно целиком
+half_left() { if ip6tables -L -n >/dev/null 2>&1 && [ -e /proc/net/if_inet6 ]; then want 4 "осталось для IPv6" "$@"; else want 0 "правило удалено" "$@"; fi; }
+
 install -m 755 scripts/srvctl /usr/local/sbin/srvctl
 mkdir -p /etc/srvbot/bots.d; echo ALLOW_ADMIN=1 > /etc/srvbot/policy
 
@@ -42,7 +45,12 @@ want 0 "заблокирован" srvctl ufwban 10.77.0.2/32;                   
 want 2 "потеряешь доступ" srvctl ufwadd deny tcp 20:30 any
 want 0 "открыт" srvctl ufwadd allow tcp 7070 any
 n=$(ufw status numbered | grep 7070 | grep -v v6 | sed -E 's/^\[ *([0-9]+)\].*/\1/')
-want 4 "осталось для IPv6" srvctl ufwdel "$n"
+half_left srvctl ufwdel "$n"
+ufw --force reset >/dev/null; ufw allow from 10.9.9.9 to any port 22 >/dev/null; ufw allow 20:30/tcp >/dev/null; ufw --force enable >/dev/null
+want 2 "не удаляю" srvctl ufwdel 2
+want 0 "открыт" srvctl ufwadd allow tcp 22 any
+half_left srvctl ufwdel 2
+want 2 "слишком большая" srvctl ufwban 0.0.0.0/1
 ufw --force disable >/dev/null
 want 4 "ВЫКЛЮЧЕН" srvctl ufwadd allow tcp 7071 any
 
@@ -51,10 +59,38 @@ unit() { printf '[Service]\nExecStart=%s\n%s\n' "$2" "${3:-}" > "/etc/systemd/sy
 unit t-good "/bin/sleep 600"; unit t-bad "/bin/sh -c 'sleep 1; exit 1'"; unit t-loop "/bin/sh -c 'exit 1'" "Restart=always
 RestartSec=5"
 want 0 "состояние: active" srvctl svcany start t-good
+unit t-fixed "/bin/false" "Restart=on-failure
+RestartSec=0"
+systemctl start t-fixed; sleep 3; is "$(systemctl is-active t-fixed)" failed
+unit t-fixed "/bin/sleep 600" "Restart=on-failure
+RestartSec=0"
+want 0 "состояние: active" srvctl svcany start t-fixed
 want 1 "состояние: failed" srvctl svcany start t-bad
 want 1 "состояние: activating" srvctl svcany start t-loop
 want 0 "состояние: inactive" srvctl svcany stop t-good
 systemctl stop t-loop
+
+echo "== терминал"
+want 5 "__SRVBOT__ 5 /srv" bash -c 'printf "cd /srv; exit 5" | srvctl exec /root'
+want 0 "__SRVBOT__ 0 /root" bash -c 'printf "seq 200000" | srvctl exec /root'
+
+echo "== ИИ пишет в домашнюю папку, хотя бот видит её только для чтения"
+useradd --system --no-create-home srvbot; useradd --system --no-create-home srvbot-mcp
+mkdir -p /home/site; chown srvbot-mcp /home/site
+install -m 644 src/srvbot/mcp.py /usr/local/lib/srvbot_mcp.py
+printf '#!/bin/sh\nexec /usr/bin/python3 -I /usr/local/lib/srvbot_mcp.py\n' > /usr/local/bin/srvbot-mcp; chmod 755 /usr/local/bin/srvbot-mcp
+printf 'MCP_MODE=full\nMCP_DIRS=/home/site\nMCP_LOGS=0\n' > /etc/srvbot/mcp.env
+echo 'srvbot ALL=(root) NOPASSWD: /usr/local/sbin/srvctl' > /etc/sudoers.d/srvbot
+ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"NAME","arguments":ARGS}}'
+sandbox() { systemd-run --quiet --wait --pipe --collect --uid=srvbot -p ProtectHome=read-only -p ProtectSystem=full -p PrivateTmp=yes "$@"; }
+mcp_ask() { sed -e "s#NAME#$1#" -e "s#ARGS#$2#" <<< "$ask" | sandbox sudo -n /usr/local/sbin/srvctl mcp; }
+want 0 "записано" mcp_ask write_file '{"path":"/home/site/a.txt","content":"ok"}'
+is "$(cat /home/site/a.txt)" ok; is "$(stat -c %U /home/site/a.txt)" srvbot-mcp
+want 0 "uid=" mcp_ask run_command '{"command":"id"}'
+want 0 "(srvbot-mcp)" mcp_ask run_command '{"command":"id"}'
+echo видно > /tmp/real-tmp.txt
+want 0 "real-tmp.txt" sandbox sudo -n /usr/local/sbin/srvctl ls /tmp
+want 0 "видно" sandbox sudo -n /usr/local/sbin/srvctl head /tmp/real-tmp.txt
 
 echo "== файлы"
 mkdir -p /mnt/small; mount -t tmpfs -o size=1m tmpfs /mnt/small; echo старое > /mnt/small/f
@@ -79,10 +115,10 @@ systemctl start demo-bot
 zip_of "main.py=import time; time.sleep(3); raise SystemExit(1)" "extra/new.py=1" "app.db=0"
 want 0 "RESULT rolledback" bash -c 'srvctl deploy demo < /tmp/new.zip'
 is "$(cat /srv/demo/main.py)" "$work"; is "$(cat /srv/demo/app.db)" 1; is "$(ls /srv/demo | tr '\n' ' ')" "app.db main.py "
-zip_of "main.py=$work # v2"
+zip_of "main.py=$work # v2" "extra/new.py=1"
 want 0 "RESULT ok" bash -c 'srvctl deploy demo < /tmp/new.zip'
 is "$(cat /srv/demo/main.py)" "$work # v2"; is "$(stat -c %U /srv/demo/main.py)" demo
 want 0 "RESULT ok" srvctl rollback demo "$(srvctl backups demo | tail -n 1 | cut -f1)"
-is "$(cat /srv/demo/main.py)" "$work"
+is "$(cat /srv/demo/main.py)" "$work"; is "$(ls /srv/demo | tr '\n' ' ')" "app.db main.py "
 
 echo; [ "$fails" = 0 ] && echo "ВСЁ РАБОТАЕТ" || { echo "ОШИБОК: $fails"; exit 1; }

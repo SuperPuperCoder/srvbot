@@ -38,11 +38,18 @@ outside() { systemd-run --quiet --wait --pipe --collect "$@" < /dev/null; }
 outside_in() { systemd-run --quiet --wait --pipe --collect "$@"; }   # с передачей stdin
 svc_do() {   # systemctl start отвечает «успех» раньше, чем программа упадёт, поэтому смотрим, что вышло
   local rc st
+  # после серии падений systemd отказывается запускать службу, пока не сбросить счётчик
+  case $1 in start|restart) systemctl reset-failed "$2" 2>/dev/null ;; esac
   systemctl "$1" "$2" 2>&1; rc=$?
   sleep 2; st=$(systemctl is-active "$2"); echo "состояние: $st"
   [ "$rc" = 0 ] || exit "$rc"
   case "$1:$st" in start:failed|start:activating|restart:failed|restart:activating|stop:active|stop:deactivating) exit 1 ;; esac
   exit 0
+}
+# У srvbot своя пустая /tmp. Настоящую показываем, запустив ту же подкоманду снаружи песочницы
+real_tmp() {
+  [[ $cmd == _* ]] && return 0
+  case "$(realpath -m -- "$1")" in /tmp|/tmp/*|/var/tmp|/var/tmp/*) outside /usr/local/sbin/srvctl "_$cmd" "$1"; exit $? ;; esac
 }
 valid_path() { [[ ${1:-} == /* && ${#1} -le 1024 && $1 != *$'\n'* ]] || { echo "недопустимый путь"; exit 2; }; }
 valid_src() { [[ $1 == any || $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ || $1 =~ ^[0-9a-fA-F:]{2,39}(/[0-9]{1,3})?$ ]] \
@@ -61,17 +68,24 @@ put_first() {   # правило — в начало. Старое такое ж
   ufw --force delete "$@" >/dev/null 2>&1
   ufw prepend "$@"
 }
-blocked_by() {   # $1 — порт или диапазон, $2 — протокол, $3 — источник → номер запрета, который сработает раньше разрешения
-  ufw status numbered | awk -v port="$1" -v proto="$2" -v src="${3%/32}" '
+# Разбор «ufw status numbered» (stdin) для порта $2, протокола $3. Что узнать — $1:
+#   block — номер запрета, который сработает раньше разрешения для источника $4
+#   reach — кого пускают правила IPv$5 без правила № $6: 2 — всех, 1 — только отдельные адреса, 0 — никого
+fw_ask() {
+  awk -v what="$1" -v port="$2" -v proto="$3" -v src="${4%/32}" -v want="${5:-0}" -v skip="${6:-0}" '
     /^\[ *[0-9]+\]/ {
       n = $0; sub(/^\[ */, "", n); sub(/\].*/, "", n)
+      if (n + 0 == skip + 0) next
       r = $0; sub(/^\[[^]]*\] +/, "", r); sub(/ *#.*/, "", r)
       fam = (r ~ /\(v6\)|[0-9a-f]:[0-9a-f:]*:/) ? 6 : 4; gsub(/ \(v6\)/, "", r)
       if (!match(r, /(ALLOW|DENY|REJECT|LIMIT)( IN| OUT| FWD)?/)) next
       act = substr(r, RSTART, RLENGTH); to = substr(r, 1, RSTART - 1); from = substr(r, RSTART + RLENGTH)
       gsub(/^ +| +$/, "", to); gsub(/^ +| +$/, "", from)
-      if (src != "any" && fam != (src ~ /:/ ? 6 : 4)) next
-      if (act ~ /OUT|FWD/ || done[fam] || (from != "Anywhere" && from != src)) next
+      if (act ~ /OUT|FWD/) next
+      allow = act ~ /ALLOW|LIMIT/
+      all = (from == "Anywhere")
+      if (sub(/ on .*/, "", to)) all = 0   # только для одного сетевого интерфейса
+      if (to == "OpenSSH") to = "22/tcp"
       if (to != "Anywhere") {
         pr = to; if (!sub(/^[^\/]*\//, "", pr)) pr = ""
         sub(/\/.*/, "", to)
@@ -79,14 +93,42 @@ blocked_by() {   # $1 — порт или диапазон, $2 — проток�
         hit = 0; split(port, w, ":"); hi = (w[2] == "") ? w[1] : w[2]
         k = split(to, list, ",")
         for (i = 1; i <= k; i++) {
-          split(list[i], p, ":"); top = (p[2] == "") ? p[1] : p[2]
-          if (p[1] ~ /^[0-9]+$/ && p[1] + 0 <= hi + 0 && top + 0 >= w[1] + 0) hit = 1
+          split(list[i], q, ":"); top = (q[2] == "") ? q[1] : q[2]
+          if (q[1] ~ /^[0-9]+$/ && q[1] + 0 <= hi + 0 && top + 0 >= w[1] + 0) hit = 1
         }
         if (!hit) next
       }
-      if (act ~ /ALLOW|LIMIT/) done[fam] = 1
+      if (what == "reach") {
+        if (fam != want || done[fam]) next
+        if (all) { done[fam] = 1; if (allow) level = 2 }
+        else if (allow) level = 1
+        next
+      }
+      if (src != "any" && fam != (src ~ /:/ ? 6 : 4)) next
+      if (done[fam] || (!all && from != src)) next
+      if (allow) done[fam] = 1
       else { print n; exit }
-    }'
+    }
+    END { if (what == "reach") print level + 0 }'
+}
+blocked_by() { ufw status numbered | fw_ask block "$1" "$2" "$3"; }
+ssh_level() {   # $1 — список правил, $2 — 4 или 6, $3 — номер удаляемого правила → кого ещё пустят по SSH
+  local p l best=0
+  for p in $(ssh_ports); do
+    l=$(fw_ask reach "$p" tcp any "$2" "${3:-0}" <<< "$1"); [ "$l" -gt "$best" ] && best=$l
+  done
+  echo "$best"
+}
+panel_open() {   # открыт ли порт веб-панели всем: учитывает и запреты, стоящие выше
+  local f l; l=$(ufw status numbered)
+  for f in 4 6; do [ "$(fw_ask reach "$PANEL_PORT" tcp any "$f" <<< "$l")" = 2 ] && return 0; done
+  return 1
+}
+wide_src() {   # подсеть, в которую почти наверняка попадёшь и ты сам: 0.0.0.0/1 — это пол-интернета
+  local p=${1#*/}
+  [ "$1" = any ] && return 0
+  [[ $1 == */* ]] || return 1
+  if [[ $1 == *:* ]]; then [ "$((10#$p))" -lt 16 ]; else [ "$((10#$p))" -lt 8 ]; fi
 }
 docker_has() {   # опубликован ли порт контейнером: Docker пускает к нему в обход ufw
   local p lo=${1%:*} hi=${1#*:}
@@ -178,8 +220,10 @@ if mode == "undo":
             path = os.path.join(dst, rel)
             if not kept(rel) and os.path.lexists(path):
                 os.unlink(path)
-                while os.path.dirname(rel) and not os.listdir(os.path.dirname(path)):   # и опустевшие папки, кроме самой dst
+                # и опустевшие папки, кроме самой dst
+                while os.path.dirname(rel) and set(os.listdir(os.path.dirname(path))) <= {"__pycache__"}:
                     rel, path = os.path.dirname(rel), os.path.dirname(path)
+                    shutil.rmtree(os.path.join(path, "__pycache__"), ignore_errors=True)
                     os.rmdir(path)
     sys.exit()
 SKIP = {".venv", "venv", "env", "__pycache__", ".git", "build", "__MACOSX"}
@@ -212,7 +256,24 @@ PY
 list_backups() {   # $1 — id; новые сверху. Точный шаблон: у ботов my и my-2 копии не должны смешиваться
   find "$BK" -maxdepth 1 -type f -name "$1-*.tar.gz" 2>/dev/null | grep -E "/$1-[0-9]{8}-[0-9]{6}\.tar\.gz$" | sort -r
 }
-prune_backups() { list_backups "$1" | tail -n +6 | xargs -r rm -f; }
+prune_backups() { local f; list_backups "$1" | tail -n +6 | while IFS= read -r f; do rm -f "$f" "$f.added"; done; }
+lock_bot() {   # два деплоя одного бота сразу перемешали бы файлы
+  mkdir -p "$BK" && chmod 700 "$BK"
+  exec 9> "$BK/.$1.lock"
+  flock -n 9 || { echo "❌ другой деплой или откат этого бота ещё идёт"; echo "RESULT fail"; exit 1; }
+}
+remove_added() {   # $1 — id, $2 — копия, к которой возвращаемся: убирает файлы, появившиеся с деплоями после неё
+  local f tmp old=""
+  tmp=$(mktemp) || return 1
+  for f in $(list_backups "$1"); do
+    [[ $(basename "$f") < $2 ]] && continue
+    [ -f "$f.added" ] || { old=1; continue; }
+    cat "$f.added" > "$tmp"; chmod 644 "$tmp"
+    as_bot python3 -c "$DATA_PY" undo "$tmp" "$DIR" "$KEEP" || echo "⚠️ Не все новые файлы удалось убрать"
+  done
+  rm -f "$tmp"
+  [ -z "$old" ] || echo "⚠️ Среди копий есть сделанные до srvbot 4.4.1. Файлы, добавленные теми деплоями, могли остаться в папке бота"
+}
 make_backup() {   # $1 — id → B. Службы уже остановлены, иначе база попадёт в копию недописанной
   mkdir -p "$BK" && chmod 700 "$BK"
   B="$BK/$1-$(date +%Y%m%d-%H%M%S).tar.gz"
@@ -220,6 +281,7 @@ make_backup() {   # $1 — id → B. Службы уже остановлены,
   tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
     || { rm -f "$B"; return 1; }
   chmod 600 "$B"
+  echo '[]' > "$B.added"   # деплой впишет сюда файлы, которых в этой копии нет
 }
 stop_units() {
   echo "⏹ Останавливаю: $UNITS"
@@ -233,6 +295,8 @@ stop_units() {
 restarts() { local u; for u in $UNITS; do echo "$u $(systemctl show -p NRestarts --value "$u")"; done; }
 start_check() {  # запускает службы, печатает упавшие. Счётчик перезапусков ловит те, что падают и поднимаются по кругу
   local u bad="" before
+  # shellcheck disable=SC2086
+  systemctl reset-failed $UNITS 2>/dev/null
   # shellcheck disable=SC2086
   systemctl start $UNITS 2>/dev/null
   before=$(restarts)
@@ -308,8 +372,10 @@ case "$cmd" in
     printf '%s' "$c" | systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec="$EXEC_TIMEOUT" \
       -E HOME=/root -E TERM=dumb -E LANG=C.UTF-8 -E SRVBOT_CWD="$cwd" \
       /bin/bash -c 'IFS= read -r -d "" __srvbot_cmd; exec < /dev/null; cd -- "$SRVBOT_CWD" 2>/dev/null || cd /root
-        eval "$__srvbot_cmd"; rc=$?; printf "\n__SRVBOT__ %s %s\n" "$rc" "$PWD"' \
-      2>&1 | head -c 400000
+        trap "printf \"\\n__SRVBOT__ %s %s\\n\" \"\$?\" \"\$PWD\"" EXIT   # сработает и на «exit 1» внутри команды
+        eval "$__srvbot_cmd"' \
+      2>&1 | { head -c 400000; rest=$(tail -c 1000 | tr -d '\0')   # в конце — код возврата, терять его нельзя
+               if [ -n "$rest" ]; then printf '\n… середина вывода пропущена …\n%s\n' "$rest"; fi; }
     ;;
 
   schedule)
@@ -358,22 +424,25 @@ case "$cmd" in
   conns)  ss -Htunp state established ;;
 
   # ================================================= файлы (всё под PIN)
-  ls)
-    admin_allowed; p=${1:-/root}; valid_path "$p"
+  ls|_ls)
+    admin_allowed; p=${1:-/root}; valid_path "$p"; real_tmp "$p"
     [ -d "$p" ] || { echo "нет такой папки"; exit 2; }
-    find "$p" -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%TY-%Tm-%Td %TH:%TM\t%m\t%u\t%f\n' 2>/dev/null | head -n 3000
+    find -H "$p" -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%TY-%Tm-%Td %TH:%TM\t%m\t%u\t%f\n' 2>/dev/null | head -n 3000
     ;;
-  stat)
-    admin_allowed; valid_path "${1:-}"
-    stat --printf '%F\t%s\t%y\t%a\t%U:%G\n' -- "$1"
+  stat|_stat)
+    admin_allowed; valid_path "${1:-}"; real_tmp "$1"
+    stat --printf '%F\t%s\t%y\t%a\t%U:%G\t' -- "$1" || exit 1
+    if [ -d "$1" ]; then echo dir; elif [ -s "$1" ]; then echo file; else echo empty; fi   # для ссылки — то, куда она ведёт
     ;;
-  head)
-    admin_allowed; valid_path "${1:-}"; [ -f "$1" ] || { echo "не файл"; exit 2; }
-    if [ ! -s "$1" ]; then :; elif grep -qI . -- "$1" 2>/dev/null; then head -c 65536 -- "$1"; else echo "__BINARY__"; fi
+  head|_head)   # код 4 — показано только начало
+    admin_allowed; valid_path "${1:-}"; real_tmp "$1"; [ -f "$1" ] || { echo "не файл"; exit 2; }
+    if [ ! -s "$1" ]; then :; elif grep -qI . -- "$1" 2>/dev/null; then
+      head -c 65536 -- "$1"; [ "$(stat -L -c %s -- "$1")" -le 65536 ] || exit 4
+    else echo "__BINARY__"; fi
     ;;
-  get)
-    admin_allowed; valid_path "${1:-}"; [ -f "$1" ] || { echo "не файл" >&2; exit 2; }
-    [ "$(stat -c %s -- "$1")" -le 49000000 ] || { echo "файл больше 49 МБ — Telegram не пропустит" >&2; exit 4; }
+  get|_get)
+    admin_allowed; valid_path "${1:-}"; real_tmp "$1"; [ -f "$1" ] || { echo "не файл" >&2; exit 2; }
+    [ "$(stat -L -c %s -- "$1")" -le 49000000 ] || { echo "файл больше 49 МБ — Telegram не пропустит" >&2; exit 4; }
     cat -- "$1"
     ;;
   put)
@@ -428,13 +497,16 @@ case "$cmd" in
       rm -f -- "$p" && echo "удалено"
     fi
     ;;
-  du)
-    p=${1:-/}; valid_path "$p"
+  du|_du)
+    p=${1:-/}; valid_path "$p"; real_tmp "$p"
     timeout 90 du -x -d1 -B1 -- "$p" 2>/dev/null | sort -rn | head -n 16
     ;;
 
   # ================================================= фаервол
-  ufwlist) ufw status numbered ;;
+  ufwlist)
+    ufw status numbered || exit 1
+    if [ -n "$PANEL_PORT" ] && panel_open; then echo "PANEL_OPEN"; fi
+    ;;
   ufwadd|_ufwadd)
     admin_allowed
     act=${1:-}; proto=${2:-}; port=${3:-}; src=${4:-any}
@@ -442,7 +514,7 @@ case "$cmd" in
     in_list "$proto" tcp udp any || { echo "протокол: tcp|udp|any"; exit 2; }
     valid_port "$port"; valid_src "$src"
     [[ $port == *:* && $proto == any ]] && { echo "для диапазона портов укажи tcp или udp"; exit 2; }
-    [ "$act" = deny ] && [[ $src == any || $src == */0 ]] && [ "$proto" != udp ] && hits_ssh "$port" && { echo "запретить SSH для всех нельзя — потеряешь доступ"; exit 2; }
+    [ "$act" = deny ] && wide_src "$src" && [ "$proto" != udp ] && hits_ssh "$port" && { echo "запретить SSH для всех нельзя — потеряешь доступ"; exit 2; }
     if [ "$cmd" = ufwadd ]; then outside /usr/local/sbin/srvctl _ufwadd "$act" "$proto" "$port" "$src"; exit $?; fi
     args=("$act"); [ "$proto" != any ] && args+=(proto "$proto")
     args+=(from "$src" to any port "$port")
@@ -462,12 +534,9 @@ case "$cmd" in
     list=$(ufw status numbered)
     line=$(echo "$list" | grep -E "^\[ *$n\]")
     [ -n "$line" ] || { echo "нет правила $n"; exit 2; }
-    sshrx="\\] +(($(ssh_ports | paste -sd '|' -))(/tcp)?|OpenSSH)( \\(v6\\))? +(ALLOW|LIMIT)"
-    if grep -qE "$sshrx" <<< "$line"; then
-      if grep -q '(v6)' <<< "$line"; then cnt=$(echo "$list" | grep -E "$sshrx" | grep -c '(v6)')
-      else cnt=$(echo "$list" | grep -E "$sshrx" | grep -vc '(v6)'); fi
-      [ "$cnt" -le 1 ] && { echo "это последнее правило, разрешающее SSH — не удаляю"; exit 2; }
-    fi
+    f=4; grep -qE '\(v6\)|[0-9a-f]:[0-9a-f:]*:' <<< "$line" && f=6
+    [ "$(ssh_level "$list" "$f" "$n")" -ge "$(ssh_level "$list" "$f")" ] \
+      || { echo "без этого правила по SSH (IPv$f) пускали бы не всех, кого сейчас, — не удаляю. Сначала добавь замену"; exit 2; }
     ufw --force delete "$n" || exit 1
     # одно правило ufw показывает дважды, для IPv4 и IPv6: без второго порт остался бы открыт
     same() { sed -E 's/^\[ *[0-9]+\] +//; s/ \(v6\)//g; s/ +/ /g; s/ $//'; }
@@ -481,7 +550,7 @@ case "$cmd" in
     ;;
   ufwban|_ufwban)
     admin_allowed; ip=${1:-}; valid_src "$ip"
-    [[ $ip == any || $ip == */0 ]] && { echo "это весь интернет — так ты заблокируешь и себя"; exit 2; }
+    wide_src "$ip" && { echo "слишком большая сеть — так ты заблокируешь и себя"; exit 2; }
     if [ "$cmd" = ufwban ]; then outside /usr/local/sbin/srvctl _ufwban "$ip"; exit $?; fi
     put_first deny from "$ip" to any || exit 1
     ufw_done "$ip заблокирован"
@@ -524,8 +593,15 @@ case "$cmd" in
   dprune) admin_allowed; docker system prune -f 2>&1 | tail -n 3 ;;
   ddf)    docker system df 2>&1 ;;
 
+  mcp)   # сервер инструментов ИИ: без root, но вне песочницы srvbot — в ней /home, /root и /etc только для чтения
+    id srvbot-mcp >/dev/null 2>&1 && [ -x /usr/local/bin/srvbot-mcp ] || { echo "доступ ИИ не настроен: bash inst.sh mcp" >&2; exit 2; }
+    exec systemd-run --quiet --wait --pipe --collect --uid=srvbot-mcp -p NoNewPrivileges=yes -p ProtectKernelTunables=yes \
+      -p ProtectKernelModules=yes -p ProtectControlGroups=yes /usr/local/bin/srvbot-mcp
+    ;;
+
   # ================================================= обслуживание
-  cleaninfo)
+  cleaninfo|_cleaninfo)
+    if [ "$cmd" = cleaninfo ]; then outside /usr/local/sbin/srvctl _cleaninfo; exit $?; fi   # иначе посчитал бы чужую /tmp
     echo "apt|$(du -sb /var/cache/apt 2>/dev/null | cut -f1)"
     echo "journal|$(du -sb /var/log/journal 2>/dev/null | cut -f1)"
     echo "logs|$(find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')"
@@ -565,9 +641,11 @@ case "$cmd" in
     admin_allowed; deploy_target "${1:-}"
     [[ ${2:-} =~ ^$1-[0-9]{8}-[0-9]{6}\.tar\.gz$ && -f $BK/${2:-} ]] || { echo "нет такого бэкапа"; exit 2; }
     if [ "$cmd" = rollback ]; then outside /usr/local/sbin/srvctl _rollback "$1" "$2"; exit $?; fi
+    lock_bot "$1"
     stop_units
     make_backup "$1" || { echo "❌ копия текущей версии не удалась — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1; }
     echo "⏪ Восстанавливаю $2"
+    remove_added "$1" "$2"
     restore_backup "$BK/$2" || { start_check >/dev/null; echo "RESULT fail"; exit 1; }
     prune_backups "$1"   # только теперь: выбранная копия сама могла быть самой старой
     bad=$(start_check)
@@ -606,6 +684,7 @@ PY
       for c in $CHECK; do [[ $c != *..* && -e $SRC/$c ]] && found=1; done
       [ -n "$found" ] || { echo "❌ архив не похож на этого бота (нет: $CHECK)"; echo "RESULT fail"; exit 1; }
     fi
+    lock_bot "$T"
     oldreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
     stop_units
     make_backup "$T" || { echo "❌ бэкап не удался — ничего не меняю"; start_check >/dev/null; echo "RESULT fail"; exit 1; }
@@ -614,6 +693,7 @@ PY
     fail=""
     echo '[]' > "$W/added"; [ -z "$B_USER" ] || chown "$B_USER" "$W/added"
     as_bot python3 -c "$DATA_PY" copy "$SRC" "$DIR" "$KEEP" "$W/added" || { echo "❌ не удалось заменить файлы"; fail=1; }
+    cat "$W/added" > "$B.added"
     newreq=$(sha256sum "$DIR/requirements.txt" 2>/dev/null | cut -d' ' -f1)
     if [ -z "$fail" ] && [ -n "$V" ] && [ -f "$DIR/requirements.txt" ] && [ "$oldreq" != "$newreq" ]; then
       echo "📚 requirements.txt изменился — ставлю зависимости"
@@ -655,7 +735,7 @@ PY
     if grep -q "Status: active" <<< "$(ufw status)"; then chk ok "Фаервол ufw включён"
     else chk warn "Фаервол ufw выключен"; fi
     if [ -n "$PANEL_PORT" ]; then
-      if grep -qE "^${PANEL_PORT}(/tcp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere" <<< "$(ufw status)"; then
+      if panel_open; then
         chk warn "Веб-панель (порт $PANEL_PORT) открыта всему интернету"
       else chk ok "Веб-панель (порт $PANEL_PORT) не открыта всем"; fi
     fi
@@ -695,7 +775,7 @@ PY
   *)
     echo "использование: srvctl {svc|svcany|kill|exec|schedule|update|aptcheck|updlog|reboot|f2b|unban|ufw|ports|conns|audit"
     echo "  ls|stat|head|get|put|rm|du | ufwlist|ufwadd|ufwdel|ufwban|ufwrestrict | dps|dstats|dinfo|dlogs|dact|dprune|ddf"
-    echo "  cleaninfo|clean | deploy|backups|rollback}"
+    echo "  cleaninfo|clean | deploy|backups|rollback | mcp}"
     exit 2
     ;;
 esac

@@ -1,6 +1,4 @@
 """Фаервол ufw."""
-import re
-
 from ..auth import confirm_kb
 from ..config import PANEL_PORT
 from ..router import action, ask_input, on_input, route
@@ -16,12 +14,11 @@ FW_BACK = [[("🧱 Фаервол", "fw"), BACK]]
 
 
 def fw_screen(msg):
-    active, rules = ufw_rules()
+    active, rules, panel_open = ufw_rules()
     lines = []
     for n, r in rules:
         icon = "🟢" if " ALLOW" in r else "🔴" if (" DENY" in r or " REJECT" in r) else "🟡"
         lines.append(f"{icon} {n}. {r}")
-    panel_open = PANEL_PORT and any(re.match(rf"^{PANEL_PORT}(/tcp)?\s.*ALLOW IN\s+Anywhere", r) for _, r in rules)
     tip = (f"\n\n⚠️ Веб-панель (порт {PANEL_PORT}) открыта всему интернету. "
            f"Кнопка «🔒 Только мой IP» закроет её для всех, кроме тебя.") if panel_open else ""
     show(msg, f"🧱 <b>Фаервол ufw</b> — {STATE_RU[active]}\n\n"
@@ -68,7 +65,7 @@ def ban(ctx):
 
 @route("fw:del", pin=True)
 def delete_list(ctx):
-    _, rules = ufw_rules()
+    rules = ufw_rules()[1]
     rows = [[(f"🗑 {n}. {r[:45]}", f"fwd:{n}")] for n, r in rules[:90]]   # Telegram: до 100 кнопок
     ctx.show("Какое правило удалить?", rows + [[("⬅️ Фаервол", "fw")]])
 
@@ -106,8 +103,8 @@ def only_input(m, text, _):
 @on_input("fwban", pin=True)
 def ban_input(m, text, _):
     ip = network(text)
-    if ip.endswith("/0"):
-        raise BadInput("это весь интернет — так ты заблокируешь и себя")
+    if int(ip.partition("/")[2]) < (16 if ":" in ip else 8):   # 0.0.0.0/1 — это пол-интернета
+        raise BadInput("слишком большая сеть — так ты заблокируешь и себя")
     send(m.chat.id, f"Заблокировать весь трафик от <b>{esc(ip)}</b>?", confirm_kb(("ufwban", ip), "fw"))
 
 

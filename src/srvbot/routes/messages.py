@@ -103,10 +103,7 @@ def on_text(m):
     elif waiting := mode(uid, "input"):
         feed_text(m, waiting)
     elif mode(uid, "term"):
-        if unlocked(uid):
-            run_message(m, text)
-        else:
-            require_unlock(send(m.chat.id, "🔒"), uid, "term")
+        run_message(m, text, ("term",))
     elif mode(uid, "ai"):
         ask_ai(m.chat.id, uid, text)
     else:

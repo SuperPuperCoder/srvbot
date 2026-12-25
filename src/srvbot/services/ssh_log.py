@@ -2,7 +2,7 @@
 import re
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime
 
 from ..shell import run
@@ -19,10 +19,28 @@ OTHER = "другие адреса"
 SSH_BAD = {}                  # {номер отрезка: Counter(ip)}
 _ssh_lock = threading.Lock()
 RX_ACC = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port")
-RX_BAD_IP = (re.compile(r"from ([0-9a-fA-F:.]+) port"), re.compile(r"user (\S+) ([0-9a-fA-F:.]+) port"))
+RX_BAD = (re.compile(r"from ([0-9a-fA-F:.]+) port (\d+)"), re.compile(r"user \S+ ([0-9a-fA-F:.]+) port (\d+)"))
+RX_REPEAT = re.compile(r"message repeated (\d+) times")
+SEEN = OrderedDict()          # (ip, порт) → уже посчитанные попытки этого соединения
 
 
-def _add_bad(ts, ip):
+def _count_bad(msg, ip, port):
+    """Одну попытку sshd описывает несколькими строками: «Invalid user», «Failed password», «Connection closed by…»."""
+    seen = SEEN.pop((ip, port), None)
+    if "Failed" in msg:
+        repeat = RX_REPEAT.search(msg)
+        n = int(repeat.group(1)) if repeat else 1
+        SEEN[ip, port] = "failed"
+        n -= seen == "invalid"   # эту попытку уже посчитали по «Invalid user»
+    else:
+        SEEN[ip, port] = seen or "invalid"
+        n = 0 if seen else 1
+    if len(SEEN) > 5000:
+        SEEN.popitem(last=False)
+    return n
+
+
+def _add_bad(ts, ip, n):
     slot = int(ts // SLOT)
     with _ssh_lock:
         if slot not in SSH_BAD:
@@ -30,7 +48,7 @@ def _add_bad(ts, ip):
             for old in [s for s in SSH_BAD if s < slot - 24 * 3600 // SLOT]:
                 del SSH_BAD[old]
         ips = SSH_BAD[slot]
-        ips[ip if ip in ips or len(ips) < MAX_IPS else OTHER] += 1
+        ips[ip if ip in ips or len(ips) < MAX_IPS else OTHER] += n
 
 
 def parse_ssh(out, notify_new=False):
@@ -55,9 +73,10 @@ def parse_ssh(out, notify_new=False):
                        f"Способ: {esc(method)}\n🕒 {datetime.fromtimestamp(ts):%d.%m %H:%M:%S}")
             continue
         if any(k in msg for k in ("Failed", "Invalid user", "authenticating user", "invalid user")):
-            mm = RX_BAD_IP[0].search(msg) or RX_BAD_IP[1].search(msg)
-            if mm:
-                _add_bad(ts, mm.groups()[-1])
+            mm = RX_BAD[0].search(msg) or RX_BAD[1].search(msg)
+            n = _count_bad(msg, *mm.groups()) if mm else 0
+            if n:
+                _add_bad(ts, mm.group(1), n)
     return cursor
 
 

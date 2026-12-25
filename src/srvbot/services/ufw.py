@@ -7,7 +7,7 @@ UFW_RULE = re.compile(r"^\[\s*(\d+)\]\s+(.*)$")
 
 
 def ufw_rules():
-    """→ (включён, [(номер, правило)]). Вместо «включён» None, если ufw не ответил."""
+    """→ (включён, [(номер, правило)], открыта ли веб-панель всем). Вместо «включён» None, если ufw не ответил."""
     rc, out = srvctl("ufwlist")
     rules = []
     for line in out.splitlines():
@@ -15,7 +15,7 @@ def ufw_rules():
         if m:
             rules.append((m.group(1), re.sub(r"\s{2,}", "  ", m.group(2)).strip()))
     active = "Status: active" in out if rc == 0 else None
-    return active, rules
+    return active, rules, "PANEL_OPEN" in out.splitlines()
 
 
 def f2b_parse():

@@ -52,6 +52,7 @@ class FakeBot:
         self.sent = []
         self.files = {}
         self.deleted = []
+        self.documents = []
 
     def _out(self, cid, text, markup, html=True):
         assert text.strip() and len(text) <= 4096
@@ -71,19 +72,24 @@ class FakeBot:
     def edit_message_text(self, text, cid, mid, reply_markup=None, **_):
         return self._out(cid, text, reply_markup)
 
-    def send_document(self, cid, doc, caption=""):
-        self.sent.append(("FILE " + caption, None))
-
     def get_file(self, file_id):
         return pytypes.SimpleNamespace(file_path=file_id)
 
     def download_file(self, path):
         return self.files[path]
 
+    def send_document(self, cid, document, caption="", parse_mode="HTML", **_):
+        data = document.file.getvalue() if hasattr(document, "file") else document.getvalue()
+        assert data and len(caption) <= 1024
+        if parse_mode == "HTML":
+            check_html(caption)
+        self.documents.append((caption, data))
+        self.sent.append(("FILE " + caption, None))
+
     def __getattr__(self, name):
         if name == "delete_message":
             return lambda cid, mid: self.deleted.append(mid)
-        if name in ("delete_message", "leave_chat", "answer_callback_query", "send_chat_action"):
+        if name in ("leave_chat", "answer_callback_query", "send_chat_action"):
             return lambda *a, **k: None
         raise AttributeError(name)
 

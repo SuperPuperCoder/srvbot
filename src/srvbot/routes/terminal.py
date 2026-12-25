@@ -9,7 +9,7 @@ from ..auth import confirm_kb, lock, require_unlock, sess, set_mode, unlocked
 from ..config import EXEC_TIMEOUT
 from ..router import action, command, route
 from ..shell import srvctl
-from ..text import ANSI, esc, lost_symbols, pre
+from ..text import ANSI, esc, fits, lost_symbols, pre
 from ..tg import BACK, error_text, kb, safe, send, send_file, show
 from ..validators import command_ok
 from .menu import main_kb
@@ -22,8 +22,9 @@ DANGER = re.compile(
     r"|\bfind\b[^;&|\n]*\s-(delete\b|(exec|ok)(dir)?\s+(\S*/)?(rm|shred|unlink)\b)|\bxargs\b[^;&|\n]*\b(rm|shred)\b"
     r"|\bmkfs|\bdd\b[^\n]*\bof=/dev/|\bwipefs|\bfdisk|\bparted|\bshred\b|>\s*/dev/([sv]d|nvme)"
     r"|>\s*/(etc|boot)/|\b(mv|truncate)\s[^;&|\n]*(?<=\s)/(etc|usr|var|boot|bin|sbin|lib|lib64|root|home|opt)(/|\s|$)"
-    r"|:\(\)\s*\{|(?:^|[;&|(]\s*|\bsudo\s+)(shutdown|poweroff|halt|reboot|userdel|passwd|init\s+[06])(?![\w.-])"
-    r"|\bufw\s+(--force\s+)?(disable|reset)|\bip6?tables\s+-F|\bnft\s+flush"
+    r"|:\(\)\s*\{|(?:^|[;&|(]\s*|\bsudo\s+)(?:/\S{0,40}/)?(shutdown|poweroff|halt|reboot|userdel|passwd|init\s+[06])(?![\w.-])"
+    r"|\bufw\s+(--force\s+)?(disable|reset)|\bip6?tables\s[^;&|\n]*(?<=\s)(-F|--flush)\b|\bnft\s+flush"
+    r"|\bsystemctl\s+(-\S+\s+)*(reboot|poweroff|halt|kexec|rescue|emergency|isolate|soft-reboot)\b"
     r"|\bsystemctl\s+(stop|disable|mask)\s[^;&|\n]*\b(ssh|sshd|srvbot)\b"
     r"|\bch(mod|own)\s[^;&|\n]*(?<=\s)(-[a-z]*r|--recursive\b)"
     r"|\bdocker\s+(system|volume|image|container)\s+prune|\bdocker\s+volume\s+rm|\bdrop\s+(database|table)\b", re.I)
@@ -47,21 +48,26 @@ def term_on(msg, uid):
               f"/exit — выйти, /lock — выйти и закрыть доступ.", term_kb())
 
 
-LONG = 4000   # длиннее Telegram режет сам, и каждый кусок выполнился бы отдельной командой
+# Длинный текст Telegram делит сам, и каждый кусок выполнился бы отдельной командой. Приложения режут по пустой
+# строке где угодно от половины лимита (4096), поэтому подозрителен любой кусок от 2048
+LONG = 2048
 
 
-def run_message(m, cmd):
-    """Команда из сообщения. Искажённую по дороге не выполняем."""
+def run_message(m, cmd, back=None):
+    """Команда из сообщения. Искажённую по дороге не выполняем. back — режим, в который вернуться после PIN."""
+    uid = m.from_user.id
     if len(cmd) >= LONG:
-        set_mode(m.from_user.id)
-        send(m.chat.id, "⚠️ Слишком длинно: Telegram делит такой текст на части, и они выполнились бы по отдельности. "
+        set_mode(uid)
+        send(m.chat.id, f"⚠️ Длиннее {LONG} символов: Telegram делит такой текст на части, и они выполнились бы по отдельности. "
                         "Ничего не запустил и вышел из терминала. Пришли скрипт файлом через 📁 Файлы.", main_kb())
     elif lost_symbols(m):
         send(m.chat.id, "⚠️ Telegram превратил часть команды в оформление и убрал символы (<code>`</code>, <code>**</code>, "
                         "<code>__</code> или <code>||</code>). Ничего не запустил.\n"
                         "Выдели команду целиком, выбери «Моноширинный» и отправь снова.")
-    else:
-        run_cmd(m.chat.id, m.from_user.id, cmd)
+    elif unlocked(uid):
+        run_cmd(m.chat.id, uid, cmd)
+    elif command_ok(cmd):   # после PIN выполним именно её
+        require_unlock(send(m.chat.id, "🔒"), uid, "tq:" + cmd, back)
 
 
 def run_cmd(cid, uid, cmd, confirmed=False):
@@ -101,13 +107,15 @@ def _exec_worker(m, uid, cmd):
             code = int(mm.group(1))
             s["cwd"] = mm.group(2).strip() or s["cwd"]
             out = out[:mm.start()]
+        elif rc == 0:   # команда заменила собой оболочку (exec …)
+            code = 0
         elif rc == 3:
             out = "Терминал выключен на сервере: ALLOW_ADMIN=0 в /etc/srvbot/policy"
         out = ANSI.sub("", out).rstrip()
         status = "✅" if code == 0 else (f"❌ код {code}" if code is not None else "⚠️ прервано (таймаут или ошибка)")
         head = f"<code>{esc(s['cwd'])}# {esc(cmd[:300])}</code>\n"
         tail = f"\n{status} · {time.time() - t0:.1f} с"
-        if len(out) > 3500:
+        if not fits(out):
             show(m, head + f"📎 Вывод большой ({len(out)} символов) — отправляю файлом." + tail)
             send_file(m.chat.id, out, "output.txt")
         else:
@@ -143,8 +151,8 @@ def do_exec(ctx, cmd):
 
 @command("sh", keep=True)
 def c_sh(m):
-    uid = m.from_user.id
-    if unlocked(uid):
-        run_message(m, (m.text or "").partition(" ")[2])
+    cmd = (m.text or "").partition(" ")[2].strip()
+    if cmd:
+        run_message(m, cmd)
     else:
-        require_unlock(send(m.chat.id, "🔒"), uid, "term")
+        send(m.chat.id, "Использование: <code>/sh команда</code>", kb([[("💻 Терминал", "term"), BACK]]))

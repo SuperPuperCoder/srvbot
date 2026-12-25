@@ -1127,7 +1127,7 @@ EOF
       || warn "$d: у $MCP_USER нет прав на чтение. Открыть: setfacl -R -m u:$MCP_USER:rX $d (и :x на папки выше)"
   done
   # проверяем тем же путём, каким ходит бот
-  a=$(echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | runuser -u srvbot -- sudo -n -u "$MCP_USER" "$MCP_BIN" 2>/dev/null || true)
+  a=$(echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | runuser -u srvbot -- sudo -n "$SRVCTL" mcp 2>/dev/null || true)
   [[ $a == *'"host_status"'* ]] || die "сервер MCP не ответил: проверь sudo и $MCP_CONF"
   ok "доступ ИИ: $([ "$mode" = full ] && echo "полный, без root" || echo "только чтение") · папки: ${dirs[*]:-никакие} · журналы: $([ "$logs" = 1 ] && echo да || echo нет)"
   [ -n "$(get_conf AI_API_KEY "")" ] || echo "   Сам ИИ ещё не подключён: bash inst.sh ai"

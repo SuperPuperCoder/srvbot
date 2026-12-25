@@ -5,9 +5,10 @@ import os
 from ..auth import confirm_kb, sess
 from ..router import action, ask_input, on_input, ref, route
 from ..shell import run_raw, srvctl
-from ..text import esc, human, lost_symbols, pre, to_int
+from ..text import esc, fits, human, lost_symbols, pre, to_int
 from ..tg import BACK, bg, kb, rk, send, send_file, show
 from ..validators import BadInput, integer, optional, parent, path_ok
+from .terminal import LONG
 
 log = logging.getLogger("srvbot")
 
@@ -64,6 +65,10 @@ def fm_file(msg, path):
         show(msg, f"❌ {esc(out)}", kb([[("⬅️ Папка", f"fd:{rk(parent(path))}")]]))
         return
     k = rk(path)
+    if f[5:] == ["dir"]:
+        show(msg, f"🔗 <code>{esc(path)}</code>\n\nЭто ссылка на папку." if "link" in f[0] else f"📁 <code>{esc(path)}</code>",
+             kb([[("📂 Открыть", f"fd:{k}"), ("🗑 Удалить", f"fr:{k}")], [("⬅️ Папка", f"fd:{rk(parent(path))}"), BACK]]))
+        return
     show(msg, f"📄 <code>{esc(path)}</code>\n\nТип: {esc(f[0])}\nРазмер: {human(to_int(f[1]))}\n"
               f"Изменён: {esc(f[2][:19])}\nПрава: {esc(f[3])} · {esc(f[4])}",
          kb([[("👁 Показать", f"fv:{k}"), ("⬇️ Скачать", f"fg:{k}")],
@@ -73,14 +78,15 @@ def fm_file(msg, path):
 
 def fm_view(cid, path):
     rc, out = srvctl("head", path)
-    if rc != 0:
+    part = " (первые 64 КБ, целиком — «⬇️ Скачать»)" if rc == 4 else ""
+    if rc not in (0, 4):
         send(cid, "❌ " + esc(out))
     elif out == "__BINARY__":
         send(cid, "Это бинарный файл — показать нельзя, можно скачать ⬇️.")
     elif not out:
         send(cid, "Файл пустой.")
-    elif len(out) > 3500:
-        send_file(cid, out, os.path.basename(path) + ".txt", "👁 " + path)
+    elif part or not fits(out):
+        send_file(cid, out, os.path.basename(path) + ".txt", "👁 " + path[-900:] + part)
     else:
         send(cid, f"👁 <code>{esc(path)}</code>\n" + pre(out))
 
@@ -90,7 +96,10 @@ def fm_get(cid, path):
     if rc != 0:
         send(cid, "❌ " + esc(err or "не удалось прочитать"))
         return
-    send_file(cid, data, os.path.basename(path) or "file", "⬇️ " + path)
+    if not data:   # пустой документ Telegram не принимает
+        send(cid, f"Файл <code>{esc(path)}</code> пустой, скачивать нечего.")
+        return
+    send_file(cid, data, os.path.basename(path) or "file", "⬇️ " + path[-900:])
 
 
 def fm_du(msg, path):
@@ -176,7 +185,7 @@ def go_to_input(m, text, _):
 @on_input("edit", pin=True)
 def edit_input(m, _, path):
     text = m.text or ""   # без strip: отступы и пустые строки в файле важны
-    if len(text) >= 4000:   # остаток придёт отдельным сообщением: ждать его нельзя, он затёр бы файл
+    if len(text) >= LONG:   # остаток придёт отдельным сообщением: ждать его нельзя, он затёр бы файл
         send(m.chat.id, "❌ Слишком длинно: Telegram делит такой текст на части, и файл получился бы обрезанным. "
                         "Пришли его документом.", kb([[("✏️ Заменить", f"fe:{rk(path)}"), BACK]]))
         return

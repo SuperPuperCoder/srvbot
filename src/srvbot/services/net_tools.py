@@ -14,12 +14,13 @@ from ..validators import host_ok, host_port
 
 
 def tool_ping(h):
-    rc, out = run(["ping", "-c", "4", "-W", "2", "-i", "0.5", host_ok(h)], 20)
+    h = host_ok(h)
+    rc, out = run(["ping", "-c", "4", "-W", "2", "-i", "0.5", h], 20)
     return f"📶 <b>ping {esc(h)}</b>\n" + pre(out)
 
 
 def tool_trace(h):
-    host_ok(h)
+    h = host_ok(h)
     if shutil.which("traceroute"):
         rc, out = run(["traceroute", "-n", "-w", "2", "-q", "1", "-m", "20", h], 60)
     elif shutil.which("tracepath"):
@@ -42,7 +43,7 @@ def tool_port(text):
 
 
 def tool_dns(h):
-    host_ok(h)
+    h = host_ok(h)
     out = []
     try:
         ipaddress.ip_address(h)

@@ -62,6 +62,16 @@ def test_text_helpers():
     assert text.to_int("7") == 7 and text.to_int("[not set]") == 0 and text.to_int(None) == 0
 
 
+def test_long_text_fits_after_escaping():
+    """Кавычки и скобки в HTML длиннее: без учёта этого Telegram-сообщение теряло строки."""
+    long = "\n".join(f'{{"key{n}": "<value & {n}>"}}' for n in range(400))
+    parts = text.chunks(long)
+    assert "\n".join(parts) == long and all(len(text.esc(p)) <= 3500 for p in parts)
+    for t in ("<" * 9000, "a<" * 5000, long, "x" * 9000):
+        assert len(text.pre(t)) < 3530 and text.pre(t).endswith("</pre>") and "".join(text.chunks(t)).replace("\n", "") == t.replace("\n", "")
+    assert text.pre("a" * 3500) == "<pre>" + "a" * 3500 + "</pre>"
+
+
 def test_invisible_characters_are_shown():
     assert text.visible("ls\n\tпапка 📁") == "ls\n\tпапка 📁"
     assert text.visible("rm \u202eabc\u200b\r") == "rm <U+202E>abc<U+200B><U+000D>"

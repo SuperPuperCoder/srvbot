@@ -12,7 +12,7 @@ from ..state import SET, STATE, save_state
 from ..text import esc, to_int
 from ..tg import bot, kb, notify, resend_undelivered, rk, safe
 from .caches import APT, AUDIT, reboot_needed, update_summary
-from .metrics import M, disks
+from .metrics import disks
 from .report import daily_report
 from .ssh_log import ssh_backfill, ssh_follow
 from .systemd import ICON, units_show
@@ -41,8 +41,8 @@ def check_resources():
         if mount != "/":
             key, name = f"disk:{mount}", f"Диск {esc(mount)}"
         flag(key, dp >= DISK_ALERT, dp < DISK_ALERT - 5, f"<b>{name} заполнен на {dp:.0f}%</b>", f"{name}: {dp:.0f}%")
-    flag("mem", M.mem >= MEM_ALERT, M.mem < MEM_ALERT - 10, f"<b>Память занята на {M.mem:.0f}%</b>",
-         f"Память: {M.mem:.0f}%")
+    mem = psutil.virtual_memory().percent   # не M.mem: сразу после запуска там ещё ноль
+    flag("mem", mem >= MEM_ALERT, mem < MEM_ALERT - 10, f"<b>Память занята на {mem:.0f}%</b>", f"Память: {mem:.0f}%")
     cpus = psutil.cpu_count() or 1
     l5 = os.getloadavg()[1]
     flag("load", l5 > cpus * 2, l5 < cpus, f"<b>Высокая нагрузка</b>: {l5:.2f} при {cpus} ядрах",

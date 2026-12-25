@@ -75,7 +75,7 @@ def test_srvctl_reads_user_choice(tmp_path):
     """Аудит доходит до конца, а службы и порт берутся из config.env; мусор в нём отбрасывается."""
     (tmp_path / "config.env").write_text("MANAGED_UNITS=nginx $(id) a;b srvbot\nPANEL_PORT=9000\n", encoding="utf-8", newline="\n")
     text = (ROOT / "scripts/srvctl").read_text(encoding="utf-8").replace("CONF=/etc/srvbot/config.env", "CONF=./config.env")
-    stubs = "systemctl() { echo \"SYS $*\"; }; sshd() { :; }; ufw() { echo 'Status: active'; echo '9000 ALLOW Anywhere'; }; apt() { :; }\n"
+    stubs = "systemctl() { echo \"SYS $*\"; }; sshd() { :; }; ufw() { echo 'Status: active'; echo '[ 1] 9000  ALLOW IN  Anywhere'; }; apt() { :; }\n"
     (tmp_path / "s.sh").write_text(text.replace("cmd=${1:-}\n", stubs + "cmd=${1:-}\n", 1), encoding="utf-8", newline="\n")
 
     def srvctl(*args):

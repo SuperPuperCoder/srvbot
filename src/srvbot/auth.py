@@ -94,7 +94,11 @@ def like_pin(uid, text):
     """Похоже ли сообщение на PIN, отправленный мимо запроса. Сам PIN не сверяем: иначе его можно было бы подбирать."""
     if mode(uid, "input") or not re.fullmatch(r"\S{6,64}", text):
         return False
-    return text.isdigit() or (sess(uid)["until"] < time.time() < sess(uid)["pin_asked"] + 300 and not text.startswith("/"))
+    if text.isdigit():
+        return True
+    # PIN из букв и цифр ждём только сразу после запроса. Обычные слова («спасибо») не трогаем
+    return sess(uid)["until"] < time.time() < sess(uid)["pin_asked"] + 300 and not text.startswith("/") \
+        and re.search(r"\d", text) is not None
 
 
 def pin_ok(pin):
@@ -108,7 +112,8 @@ def pin_ok(pin):
         return False
 
 
-def require_unlock(msg, uid, then):
+def require_unlock(msg, uid, then, back=None):
+    """Доступ открыт? Если нет — спрашивает PIN, потом «нажимает» кнопку then и возвращает в режим back (или прежний)."""
     if unlocked(uid):
         return True
     if not PIN_HASH:
@@ -119,7 +124,7 @@ def require_unlock(msg, uid, then):
         show(msg, f"⛔ Слишком много неверных PIN. Попробуй через {int(wait // 60) + 1} мин.",
              kb([[BACK]]))
         return False
-    before = mode(uid)
+    before = back or mode(uid)
     set_mode(uid, "pin", then, before[2] if before and before[0] == "pin" else before)
     sess(uid)["pin_asked"] = time.time()
     show(msg, "🔒 <b>Нужен PIN</b>\nОтправь PIN сообщением — я сразу его удалю.\n"

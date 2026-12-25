@@ -33,6 +33,29 @@ def test_each_real_disk_is_listed_once(mounts):
     assert [m for m, _ in metrics.disks()] == ["/"]
 
 
+def test_no_false_good_news_after_start(mounts, monkeypatch):
+    sent = []
+    monkeypatch.setattr(monitor, "notify", sent.append)
+    monkeypatch.setattr(monitor, "save_state", lambda: None)
+    monkeypatch.setitem(monitor.STATE, "alerts", {"mem": True})
+    monkeypatch.setattr(monitor.os, "getloadavg", lambda: (0, 0, 0), raising=False)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: NS(percent=95))
+    monitor.check_resources()   # фоновые метрики ещё не собраны, а память по-прежнему занята
+    assert sent == []
+
+
+def test_one_ssh_attempt_is_counted_once(monkeypatch):
+    monkeypatch.setattr(ssh_log, "SSH_BAD", {})
+    ssh_log.SEEN.clear()
+    now = time.time()
+    ssh_log.parse_ssh("\n".join(f"{now} h sshd[1]: {x}" for x in (
+        "Invalid user bob from 1.1.1.1 port 50", "Failed password for invalid user bob from 1.1.1.1 port 50 ssh2",
+        "Connection closed by invalid user bob 1.1.1.1 port 50 [preauth]",
+        "Connection closed by authenticating user root 2.2.2.2 port 60 [preauth]",
+        "Failed password for root from 3.3.3.3 port 70 ssh2", "message repeated 2 times: [ Failed password for root from 3.3.3.3 port 70 ssh2]")))
+    assert ssh_log.ssh_stats()[1] == {"1.1.1.1": 1, "2.2.2.2": 1, "3.3.3.3": 3}
+
+
 def test_alert_for_every_disk(mounts, monkeypatch):
     sent = []
     monkeypatch.setattr(monitor, "notify", sent.append)

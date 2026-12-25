@@ -17,7 +17,7 @@ def schedule_screen(msg):
     rt = SET["report_time"]
     mark = lambda cond: "✓ " if cond else ""  # noqa: E731
     onoff = lambda v: "вкл" if v else "выкл"  # noqa: E731
-    text = (f"🗓 <b>Расписание</b>\n\n<b>Автообновление</b>: {MODE_RU[mode]}"
+    text = (f"🗓 <b>Расписание</b>\nВремя сервера: {datetime.now():%H:%M} ({esc(datetime.now().astimezone().tzname() or '?')})\n\n<b>Автообновление</b>: {MODE_RU[mode]}"
             + (f" в {t}\nСледующий запуск: {esc(nxt)}" if mode != "off" else "") +
             f"\n\n<b>Ежедневный отчёт</b>: {('в ' + rt) if SET['report_on'] else 'выключен'}"
             f"\n\n<b>Уведомления</b>\n🔑 входы по SSH — {onoff(SET['n_ssh'])}\n"
@@ -41,6 +41,8 @@ def schedule(ctx):
 @route("sch:m", choice(*MODE_RU))
 def set_mode(ctx, mode):
     ctx.show("⏳ Меняю расписание…")
+    SET["upd_time"] = timer_info()[1]   # время, которое стоит на самом деле: его могли поменять на сервере
+    save_state()
     apply_timer(ctx, mode)
 
 

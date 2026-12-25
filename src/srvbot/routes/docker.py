@@ -4,7 +4,7 @@ from ..router import action, ref, route
 from ..shell import srvctl
 from ..text import ANSI, esc, pre
 from ..tg import BACK, kb, rk, send, show
-from ..validators import choice
+from ..validators import BadInput, choice
 
 DSTATE = {"running": "🟢", "exited": "⚪", "paused": "🟡", "restarting": "🟡", "dead": "🔴", "created": "⚪"}
 DACT_RU = {"start": "запустить", "stop": "остановить", "restart": "перезапустить", "rm": "удалить"}
@@ -13,9 +13,11 @@ DOCK_BACK = [[("⬅️ Docker", "dock"), BACK]]
 
 
 def dock_list():
-    _, out = srvctl("dps")
+    rc, out = srvctl("dps")
     if out.strip() == "__NODOCKER__":
         return None
+    if rc != 0:
+        raise BadInput("Docker установлен, но не отвечает: " + out[-500:])
     res = []
     for line in out.splitlines():
         f = line.split("\t")

@@ -159,7 +159,9 @@ def test_hidden_password_is_never_overwritten(host):
     "client-secret-v2: hunter22", "AWS_SECRET_ACCESS_KEY=hunter22", "MY_TOKEN=hunter22",
     "mysql --password hunter22", "app --api-key hunter22 --x", "PASS: hunter22", "redis://:hunter22@h/0",
     "postgres://u:p@hunter22@h/x", "<db-password>hunter22</db-password>", "define('DB_PASSWORD', 'hunter22');",
-    "CREATE USER a IDENTIFIED BY 'hunter22'"])
+    "CREATE USER a IDENTIFIED BY 'hunter22'",
+    "mysqldump -u root -phunter22 db", "curl -s -u bob:hunter22 https://x", "requirepass hunter22", "APP_KEY=hunter22",
+    "encryption_key: hunter22", "Cookie: sid=hunter22", "Пароль: hunter22"])
 def test_secrets_are_hidden(line):
     assert "hunter22" not in mcp.hide_secrets(line) and "[скрыто]" in mcp.hide_secrets(line)
 
@@ -183,10 +185,10 @@ def test_command_output_and_time_are_limited(host):
 
 
 def test_hiding_secrets_is_fast_on_huge_lines():
-    t = time.monotonic()
-    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@"):
+    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass "):
+        t = time.monotonic()
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
-    assert time.monotonic() - t < 15
+        assert time.monotonic() - t < 8, s
 
 
 def test_file_that_talks_about_marks_can_be_written(host):

@@ -22,12 +22,13 @@ rm() { only_here "$@" && command rm "$@"; }
 rmdir() { only_here "$@" && command rmdir "$@"; }
 logger() { echo "$*" >> "$TOP/journal"; }
 sleep() { :; }
-outside() { shift; bash "$TOP/s.sh" "$@"; }
+flock() { [ ! -f "$TOP/locked" ]; }
+outside() { shift; echo "$1" >> "$TOP/outside"; bash "$TOP/s.sh" "$@"; }
 outside_in() { outside "$@"; }
 systemd-run() {   # опции — в args, саму программу запускаем с тем же stdin
   printf '%s\n' "$@" > "$TOP/args"
   while [[ $1 == -* ]]; do
-    case $1 in -E) export "${2?}"; shift 2 ;; -p) shift 2 ;; *) shift ;; esac
+    case $1 in --uid=*) shift ;; -E) export "${2?}"; shift 2 ;; -p) shift 2 ;; *) shift ;; esac
   done
   "$@"
 }
@@ -35,6 +36,7 @@ systemctl() {
   case $1 in
     stop) [ -f "$TOP/stubborn" ] || touch "$TOP/stopped"
           [ ! -f "$TOP/live" ] || { cat "$TOP/live" >> "$TOP/bot/app.db"; rm "$TOP/live"; } ;;   # запись в последний момент
+    reset-failed) echo "reset $2" >> "$TOP/journal" ;;
     start) rm -f "$TOP/stopped" ;;
     show) if grep -q LOOP "$TOP/bot/main.py"; then echo x >> "$TOP/loops"; wc -l < "$TOP/loops"; else echo 0; fi ;;
     is-active) [ $# = 2 ] && cat "$TOP/state" 2>/dev/null
@@ -91,6 +93,7 @@ def box(tmp_path):
     """Папка с ботом demo и функция sh(команда bash) → вывод; внутри доступна s — srvctl."""
     text = (ROOT / "scripts/srvctl").read_text(encoding="utf-8")
     for old, new in (("BOTS_D=/etc/srvbot/bots.d", 'BOTS_D="$TOP/bots.d"'), ("POLICY=/etc/srvbot/policy", 'POLICY="$TOP/policy"'),
+                     ("CONF=/etc/srvbot/config.env", 'CONF="$TOP/config.env"'),
                      ("BK=/var/backups/srvbot-deploy", 'BK="$TOP/bk"'), ("\ncmd=${1:-}\n", STUBS + "\ncmd=${1:-}\n")):
         assert text.count(old) == 1, old
         text = text.replace(old, new)
@@ -117,7 +120,7 @@ def get(folder, name):
     return (folder / name).read_text(encoding="utf-8")
 
 
-def backups(box):
+def backups(box):   # без списков .added
     return sorted(p.name for p in (box.dir / "bk").glob("*.tar.gz"))
 
 
@@ -273,6 +276,90 @@ def test_deleting_half_of_a_rule_is_reported(box):
     put(box.dir, {"rules": OPEN})
     assert "осталось для IPv6, номер 3" in box("s _ufwdel 2")
     assert "правило удалено" in box("s _ufwdel 3")
+
+
+SSH_ANY, SSH_ONE = "2222/tcp  ALLOW IN  Anywhere", "2222/tcp  ALLOW IN  10.9.9.9"
+
+
+@pytest.mark.parametrize("before, n, ok", [
+    ([SSH_ANY, SSH_ONE], 1, False),                                    # остался бы только чужой адрес
+    ([SSH_ANY, SSH_ONE], 2, True),
+    (["2220:2230/tcp  ALLOW IN  Anywhere"], 1, False),                 # SSH открыт только диапазоном
+    (["2220:2230/tcp  ALLOW IN  Anywhere", SSH_ANY], 2, True),
+    (["22,2222/tcp  LIMIT IN  Anywhere"], 1, False),
+    (["Anywhere  ALLOW IN  Anywhere"], 1, False),
+    ([SSH_ONE], 1, False), ([SSH_ONE, "2222  ALLOW IN  10.8.8.8"], 1, True),
+    ([SSH_ANY, "2222  DENY IN  Anywhere", "2222  ALLOW IN  Anywhere"], 1, False),   # второе разрешение закрыто запретом
+    (["2222  DENY IN  Anywhere", SSH_ANY], 1, True), (["2222/udp  ALLOW IN  Anywhere"], 1, True),
+    ([SSH_ANY, "2222/tcp (v6)  ALLOW IN  Anywhere (v6)"], 2, False),
+    ([SSH_ANY, "2222/tcp on eth0  ALLOW IN  Anywhere"], 1, False), (["80/tcp  ALLOW IN  Anywhere"], 1, True)])
+def test_ssh_stays_open_after_deleting_a_rule(box, before, n, ok):
+    put(box.dir, {"rules": "\n".join(before) + "\n"})
+    out = box(f"s _ufwdel {n}")
+    assert (len(rules(box)) < len(before)) is ok and ("не удаляю" in out) is not ok, out
+
+
+def test_panel_state_respects_denials(box):
+    put(box.dir, {"rules": "8443  DENY IN  Anywhere\n8443  ALLOW IN  Anywhere\n", "config.env": "PANEL_PORT=8443\n"})
+    assert "PANEL_OPEN" not in box("s ufwlist") and "8443) не открыта" in box("s audit")
+    put(box.dir, {"rules": "8000:9000/tcp  ALLOW IN  Anywhere\n"})
+    assert "PANEL_OPEN" in box("s ufwlist") and "8443) открыта" in box("s audit")
+
+
+@pytest.mark.parametrize("args", ["_ufwban 0.0.0.0/1", "_ufwban 2000::/3", "_ufwadd deny tcp 2222 128.0.0.0/1"])
+def test_half_of_internet_is_not_banned(box, args):
+    put(box.dir, {"rules": OPEN})
+    box("s " + args)
+    assert rules(box)[0] == "22/tcp ALLOW IN Anywhere"
+
+
+def test_start_after_many_failures(box):
+    put(box.dir, {"state": "active\n"})
+    box("s svcany start nginx")
+    assert "reset nginx" in get(box.dir, "journal")
+
+
+@pytest.mark.parametrize("cmd, end", [("exit 3", "__SRVBOT__ 3 "), ("cd /; false", "__SRVBOT__ 1 /"), ("echo ok", "__SRVBOT__ 0 "),
+                                      ("head -c 900000 /dev/zero | tr '\\0' x; exit 7", "__SRVBOT__ 7 ")])
+def test_exec_always_reports_code(box, cmd, end):
+    out = box("s exec /", cmd.encode())
+    assert end in out[-300:] and len(out) < 402000
+    assert ("пропущена" in out) is ("900000" in cmd)
+
+
+def test_real_tmp_is_shown(box):
+    """У службы srvbot своя /tmp, поэтому настоящую читаем снаружи."""
+    box("s ls /tmp; s stat /var/tmp/../tmp/x; s ls /usr")
+    assert get(box.dir, "outside").split() == ["_ls", "_stat"]
+
+
+def test_only_beginning_of_big_file_is_marked(box):
+    put(box.dir, {"big": "x\n" * 40000, "small": "x\n"})
+    assert "code=4" in box('s _head "$TOP/big" | tail -c 1; echo code=${PIPESTATUS[0]}')
+    assert "code=0" in box('s _head "$TOP/small"; echo code=$?')
+
+
+def test_manual_rollback_removes_new_files(box):
+    bot = box.dir / "bot"
+    put(bot, {"main.py": "v1", "utils.py": "u1"})
+    assert "RESULT ok" in deploy(box, "main.py=v2", "utils/__init__.py=пакет", "new.db=данные")
+    (bot / "utils/__pycache__").mkdir()
+    put(bot, {"utils/__pycache__/x.pyc": "x", "log.txt": "написал сам бот"})
+    first = backups(box)[0]
+    for suffix in ("", ".added"):
+        (box.dir / "bk" / (first + suffix)).rename(box.dir / ("bk/demo-20200101-000000.tar.gz" + suffix))
+    assert "RESULT ok" in deploy(box, "main.py=v3", "more.py=1")
+    out = box("s rollback demo demo-20200101-000000.tar.gz")
+    assert "RESULT ok" in out and "4.4.1" not in out, out
+    assert not (bot / "utils").exists() and not (bot / "more.py").exists() and get(bot, "main.py") == "v1"
+    assert get(bot, "new.db") == "данные" and get(bot, "log.txt") == "написал сам бот"
+
+
+def test_two_deploys_at_once_are_refused(box):
+    put(box.dir / "bot", {"main.py": "v1"})
+    put(box.dir, {"locked": ""})
+    out = deploy(box, "main.py=v2")
+    assert "ещё идёт" in out and "RESULT fail" in out and get(box.dir / "bot", "main.py") == "v1"
 
 
 @pytest.mark.parametrize("act, state, code", [("start", "active", 0), ("restart", "failed", 1), ("start", "activating", 1),

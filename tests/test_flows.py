@@ -112,10 +112,11 @@ def test_restrict_port_needs_port_without_panel(user, calls, monkeypatch):
     assert "9000" in user.say("1.2.3.4")
 
 
-def test_ban_whole_internet_is_refused(user, calls):
+@pytest.mark.parametrize("net", ["0.0.0.0/0", "0.0.0.0/1", "::/0", "2000::/3"])
+def test_ban_whole_internet_is_refused(user, calls, net):
     user.unlock()
     user.press("fw:ban")
-    assert "весь интернет" in user.say("0.0.0.0/0")
+    assert "слишком большая" in user.say(net)
 
 
 def test_file_upload(user, calls):
@@ -158,21 +159,22 @@ def test_docker_cleanup_needs_pin(user, calls):
 @pytest.mark.parametrize("cmd", [
     "rm -rf /", "rm -rf /var/lib", "rm -rf /etc/nginx", "rm -r -f x", "rm x -fr", "rm --recursive x", "/bin/rm -R x", "cd / && rm -rf *",
     "find / -delete", "find /var -name x -exec rm {} +", "find . | xargs -0 rm", "mv /etc /tmp/x", "echo x > /etc/passwd", "chmod -R 777 /srv",
-    "sudo reboot", "ufw --force reset", "systemctl stop --now ssh.service", "docker volume rm db", "dd if=/dev/zero of=/dev/sda"])
+    "systemctl reboot", "systemctl --force poweroff", "/sbin/reboot", "sudo /usr/sbin/shutdown now", "iptables --flush",
+    "iptables -t nat -F", "sudo reboot", "ufw --force reset", "systemctl stop --now ssh.service", "docker volume rm db", "dd if=/dev/zero of=/dev/sda"])
 def test_dangerous_commands_are_asked(cmd):
     assert terminal.DANGER.search(cmd)
 
 
 @pytest.mark.parametrize("cmd", [
     "rm x.txt", "rm -f /tmp/x.log", "docker run --rm -v /a:/a img", "find / -name rm", "ls -lR /etc", "grep -r rm /etc", "cat /etc/passwd",
-    "cp -r /etc/nginx /root/", "systemctl restart nginx", "last reboot", "rm x; ls -r", "echo 1 > /tmp/x", "chmod 644 /etc/hosts"])
+    "cp -r /etc/nginx /root/", "systemctl restart nginx", "systemctl status reboot.target", "iptables -L -n", "last reboot", "rm x; ls -r", "echo 1 > /tmp/x", "chmod 644 /etc/hosts"])
 def test_usual_commands_are_not_asked(cmd):
     assert not terminal.DANGER.search(cmd)
 
 
 def test_danger_check_is_fast():
     t = time.monotonic()
-    for s in ("rm ", "rm -", "find ", "mv /", "chmod -", "dd ", " -", "xargs "):
+    for s in ("rm ", "rm -", "find ", "mv /", "chmod -", "dd ", " -", "xargs ", "iptables ", "systemctl -a ", "/"):
         terminal.DANGER.search(s * (8000 // len(s)))
     assert time.monotonic() - t < 10
 
@@ -243,7 +245,8 @@ def test_stray_pin_is_deleted_and_goes_nowhere(user, monkeypatch, where):
     assert "похоже на PIN" in user.say(PIN)
     assert "похоже на PIN" in user.say("Qwerty!9")   # PIN бывает и не из цифр, после запроса ждём и такой
     assert len(user.bot.deleted) == 2 and asked == [] and auth.STATE["pin"] == {}
-    user.say("как дела на сервере")
+    for word in ("спасибо", "как дела на сервере", "Обновление!"):
+        user.say(word)
     assert len(user.bot.deleted) == 2
 
 
@@ -276,8 +279,11 @@ def test_command_changed_by_telegram_is_not_run(user, executed):
     assert "оформление" in user.say("echo date", [ent("code", 5, 4)])       # было: echo `date`
     user.say("echo 📁", [ent("pre", 0, 7)])                                 # вставлено целиком моноширинным
     assert executed == ["echo 📁"]
-    user.say("x" * 4096)
-    user.say("хвост")
+    for size in (2048, 2775, 4096):   # Telegram Desktop режет по пустой строке где-то от 2048 до 4096
+        user.press("term")
+        user.say("x" * size)
+        user.say("хвост")
+        user.say("/sh " + "x" * size)
     assert executed == ["echo 📁"]
 
 
@@ -285,9 +291,75 @@ def test_long_or_changed_file_text_is_refused(user, calls):
     user.unlock()
     user.press("fe:" + rk("/a.py"))
     assert "документом" in user.say("def init(): pass", [ent("italic", 4, 4)])
-    assert "документом" in user.say("x" * 4096)
+    assert "документом" in user.say("x" * 2100)
     user.say("вторая часть")
     assert not any("Заменить содержимое" in t for t, _ in user.bot.sent)
+
+
+def test_command_survives_pin(user, executed):
+    assert "PIN" in user.say("/sh uptime: 1")
+    user.say("000000")
+    user.say(PIN)
+    assert executed == ["uptime: 1"] and auth.mode(ADMIN) is None
+    user.press("term")
+    auth.sess(ADMIN)["until"] = 0
+    user.say("id")
+    user.say(PIN)
+    assert executed[1:] == ["id"] and auth.mode(ADMIN, "term")
+    assert "Использование" in user.say("/sh") and len(executed) == 2
+
+
+def run_now(calls, reply):
+    calls.reply["exec"] = reply
+    done = terminal.sess(ADMIN)
+    done["busy"] = True
+    return lambda bot, cmd="x": (terminal._exec_worker(SimpleNamespace(chat=SimpleNamespace(id=1), message_id=1), ADMIN, cmd),
+                                  [t for t, _ in bot.sent if not t.startswith("FILE")][-1])[1]
+
+
+@pytest.mark.parametrize("reply, icon", [((1, "a\n__SRVBOT__ 1 /tmp"), "❌ код 1"), ((0, "a"), "✅"), ((1, "a"), "прервано"),
+                                         ((0, "<b>" * 1500 + "\n__SRVBOT__ 0 /"), "✅")])
+def test_terminal_status(user, calls, reply, icon):
+    text = run_now(calls, reply)(user.bot)
+    assert icon in text and text.endswith(" с")   # итог на месте, даже если в выводе много «<»
+    if "<b>" in reply[1]:
+        assert user.bot.documents[0][1] == b"<b>" * 1500
+
+
+def test_files_with_odd_names_and_sizes(user, calls):
+    user.unlock()
+    k = rk("/tmp/a<b>&.txt")
+    calls.reply["get"] = (0, "данные")
+    user.press("fg:" + k)
+    assert user.bot.documents[-1] == ("⬇️ /tmp/a<b>&.txt", "данные".encode())
+    calls.reply["get"] = (0, "")
+    assert "пустой" in user.press("fg:" + k)
+    calls.reply["head"] = (4, "начало")
+    user.press("fv:" + k)
+    assert "первые 64 КБ" in user.bot.documents[-1][0]
+    calls.reply["stat"] = (0, "symbolic link\t5\t2026-01-01 10:00:00\t777\troot:root\tdir")
+    assert "ссылка на папку" in user.press("ff:" + k)
+    assert any("Открыть" in b for b in user.bot.buttons)
+
+
+def test_docker_without_daemon(user, calls):
+    calls.reply["dps"] = (1, "Cannot connect to the Docker daemon")
+    assert "не отвечает" in user.press("dock")
+
+
+def test_panel_warning_comes_from_srvctl(user, calls, monkeypatch):
+    monkeypatch.setattr("srvbot.routes.firewall.PANEL_PORT", "8443")
+    rules = "Status: active\n[ 1] 8443  DENY IN  Anywhere\n[ 2] 8443  ALLOW IN  Anywhere"
+    calls.reply["ufwlist"] = (0, rules)
+    assert "всему интернету" not in user.press("fw")
+    calls.reply["ufwlist"] = (0, rules + "\nPANEL_OPEN")
+    assert "всему интернету" in user.press("fw")
+
+
+def test_schedule_keeps_real_time(user, calls):
+    calls.reply["systemctl"] = (0, "TimersCalendar={ OnCalendar=*-*-* 03:15:00 ; next }\nActiveState=active")
+    user.press("sch:m:weekly")
+    assert ("schedule", "weekly", "03:15") in calls
 
 
 def test_slow_actions_do_not_block_buttons(user, calls, monkeypatch):

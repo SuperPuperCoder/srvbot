@@ -6,6 +6,7 @@
 import ipaddress
 import posixpath
 import re
+from urllib.parse import urlsplit
 
 HOST_RX = re.compile(r"(?!-)[A-Za-z0-9._:-]{1,253}")
 TIME_RX = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
@@ -55,10 +56,32 @@ def optional(conv, default):
 
 
 # ---- текст пользователя
-def host_ok(h):
-    if not HOST_RX.fullmatch(h):
+def _site(text):
+    """'https://Пример.рф:8443/путь' → (хост, порт или None): адреса часто копируют из браузера целиком."""
+    port = None
+    try:
+        if "://" in text:
+            u = urlsplit(text)
+            text, port = u.hostname or "", u.port
+            port = {"http": 80, "https": 443}.get(u.scheme) if port is None else port_ok(str(port))
+        else:
+            text = text.partition("/")[0]
+            if text.count(":") == 1:
+                text, _, p = text.partition(":")
+                port = port_ok(p)
+        if not text.isascii():
+            text = text.encode("idna").decode()
+    except (UnicodeError, ValueError) as e:
+        if isinstance(e, BadInput):
+            raise
+        raise BadInput("недопустимый адрес") from None
+    if not HOST_RX.fullmatch(text):
         raise BadInput("недопустимое имя хоста")
-    return h
+    return text, port
+
+
+def host_ok(h):
+    return _site(h)[0]
 
 
 def port_ok(p):
@@ -68,13 +91,14 @@ def port_ok(p):
 
 
 def host_port(text, default=None):
-    """'example.com 443' → (host, port). Без default порт обязателен."""
+    """'example.com 443', 'example.com:443' или ссылка → (host, port). Без default порт обязателен."""
     p = text.split()
-    if len(p) == 1 and default is not None:
-        return host_ok(p[0]), default
-    if len(p) != 2:
+    if len(p) == 2:
+        return host_ok(p[0]), port_ok(p[1])
+    host, port = _site(p[0]) if len(p) == 1 else ("", None)
+    if not host or not (port or default):
         raise BadInput("нужно: хост порт")
-    return host_ok(p[0]), port_ok(p[1])
+    return host, port or default
 
 
 def network(text):

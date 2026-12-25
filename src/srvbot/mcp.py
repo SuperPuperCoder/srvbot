@@ -44,13 +44,19 @@ SECRET_TEXT = (
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
     (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
     # начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
-    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization)"""
+    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization"""
+                r"""|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|пароль)"""
                 r"""[\w-]{0,64}["']?[ \t]*(?:[=:]|,(?=[ \t]*["']))[ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
      r"\1[скрыто]"),
     (re.compile(r"(?i)(--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
     (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]*:)[^\s/]+@"), r"\1[скрыто]@"),
     (re.compile(r"(?i)(<[\w:-]{0,40}?(?:password|passwd|secret|token|api-?key)[\w-]{0,40}>)[^<\n]+"), r"\1[скрыто]"),
     (re.compile(r"(?i)(\bidentified[ \t]+by[ \t]+)('[^'\n]*'|\"[^\"\n]*\")"), r"\1[скрыто]"),
+    # пароль прямо в команде: mysql -pПАРОЛЬ, curl -u имя:ПАРОЛЬ; в настройках redis: requirepass ПАРОЛЬ
+    (re.compile(r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|sshpass)\b[^\n]{0,100}?\s-p)[^\s]+"), r"\1[скрыто]"),
+    (re.compile(r"(\bcurl\b[^\n]{0,100}?\s(?:-u|--user)[ \t]*[^\s:]{1,100}:)\S+"), r"\1[скрыто]"),
+    (re.compile(r"(?im)^([ \t]*(?:requirepass|masterauth)[ \t]+)\S+"), r"\1[скрыто]"),
+    (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[скрыт токен]"),
     (re.compile(r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+"), "[скрыт токен]"),
 )
 HIDDEN = re.compile(r"\[скрыт[^\]\n]*\]", re.I)   # метки, которые hide_secrets ставит вместо секретов

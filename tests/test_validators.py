@@ -30,7 +30,11 @@ def test_host_rejects(host):
 def test_host_port():
     assert v.host_port("example.com 443") == ("example.com", 443)
     assert v.host_port("example.com", 443) == ("example.com", 443)
-    for bad in ("example.com", "a 99999", "a b c", ""):
+    assert v.host_port("example.com:8443", 443) == v.host_port("https://example.com:8443/x?y#z", 443) == ("example.com", 8443)
+    assert v.host_port("https://user@example.com/a") == ("example.com", 443) and v.host_port("http://example.com") == ("example.com", 80)
+    assert v.host_port("https://[2001:db8::1]:8443/") == ("2001:db8::1", 8443) and v.host_ok("2001:db8::1") == "2001:db8::1"
+    assert v.host_ok("https://пример.рф/путь") == "xn--e1afmkfd.xn--p1ai" and v.host_ok("example.com/") == "example.com"
+    for bad in ("example.com", "a 99999", "a b c", "", "a:99999", "https://", "https://a:x/", "https://-o/", "https://a:0/"):
         with pytest.raises(v.BadInput):
             v.host_port(bad)
 
