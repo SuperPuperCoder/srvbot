@@ -247,7 +247,7 @@ def monitoring(ctx, hours):
     ctx.show(monitor_text(int(hours)), [[BACK]])
 ```
 
-**CI** проверяет каждый push (тесты, `pyflakes`, `shellcheck`) и собирает `bot.zip`. Тег `v4.3` публикует релиз с готовыми файлами.
+**CI** проверяет каждый push (тесты, `pyflakes`, `shellcheck`) и собирает `bot.zip`. Тег `v4.4` публикует релиз с готовыми файлами.
 Правила для разработчиков и ИИ-агентов: [AGENTS.md](AGENTS.md).
 
 ## 📄 Лицензия
