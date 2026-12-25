@@ -276,7 +276,8 @@ remove_added() {   # $1 — id, $2 — копия, к которой возвр�
 }
 make_backup() {   # $1 — id → B. Службы уже остановлены, иначе база попадёт в копию недописанной
   mkdir -p "$BK" && chmod 700 "$BK"
-  B="$BK/$1-$(date +%Y%m%d-%H%M%S).tar.gz"
+  # в имени секунды: вторая копия за ту же секунду затёрла бы первую
+  while B="$BK/$1-$(date +%Y%m%d-%H%M%S).tar.gz"; [ -e "$B" ]; do sleep 1; done
   echo "📦 Копия текущей версии вместе с базой: $(basename "$B")"
   tar czf "$B" --exclude=./.venv --exclude=./venv --exclude=./env --exclude=./build --exclude=__pycache__ -C "$DIR" . \
     || { rm -f "$B"; return 1; }

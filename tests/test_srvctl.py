@@ -355,6 +355,19 @@ def test_manual_rollback_removes_new_files(box):
     assert get(bot, "new.db") == "данные" and get(bot, "log.txt") == "написал сам бот"
 
 
+def test_backups_of_one_second_do_not_overwrite(box):
+    """Часы стоят, пока скрипт не подождёт: копия отката не должна затереть копию деплоя."""
+    clock = 'date() { [ -f "$TOP/later" ] && echo 20260101-000001 || echo 20260101-000000; }\nsleep() { touch "$TOP/later"; }\n'
+    text = get(box.dir, "s.sh")
+    put(box.dir, {"s.sh": text.replace("\ncmd=${1:-}\n", "\n" + clock + "cmd=${1:-}\n", 1)})
+    (box.dir / "bk").mkdir()
+    put(box.dir / "bk", {"demo-20260101-000000.tar.gz": "прежняя"})
+    put(box.dir / "bot", {"main.py": "v1"})
+    assert "RESULT ok" in deploy(box, "main.py=v2")
+    assert backups(box) == ["demo-20260101-000000.tar.gz", "demo-20260101-000001.tar.gz"]
+    assert get(box.dir / "bk", "demo-20260101-000000.tar.gz") == "прежняя"
+
+
 def test_two_deploys_at_once_are_refused(box):
     put(box.dir / "bot", {"main.py": "v1"})
     put(box.dir, {"locked": ""})
