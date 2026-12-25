@@ -239,3 +239,11 @@ def api(monkeypatch):
     yield Api
     srv.shutdown()
     srv.server_close()
+
+
+def pytest_terminal_summary(terminalreporter):
+    """На GitHub журнал виден только после входа, поэтому упавшие проверки дублируем заметками на странице запуска."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        for r in terminalreporter.stats.get("failed", []) + terminalreporter.stats.get("error", []):
+            text = str(r.longrepr)[-1200:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+            terminalreporter.write_line(f"::error title={r.nodeid.split('[')[0].replace('::', ' ')}::{text}")

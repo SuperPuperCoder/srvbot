@@ -9,10 +9,12 @@ want() {   # want <код> <текст> <команда…> — код возв�
   local code=$1 text=$2 out rc; shift 2
   out=$("$@" 2>&1); rc=$?
   if [ "$rc" = "$code" ] && [[ $out == *"$text"* ]]; then echo "ok   $*"
-  else echo "FAIL $* → код $rc, ждали $code и «$text»:"; sed 's/^/     /' <<< "$out"; fails=$((fails + 1)); fi
+  else echo "FAIL $* → код $rc, ждали $code и «$text»:"; sed 's/^/     /' <<< "$out"
+    note "$* → код $rc, ждали $code и «$text»: ${out:0:600}"; fails=$((fails + 1)); fi
 }
+note() { [ -z "${CI:-}" ] || echo "::error title=real_system::$(tr '\n' '|' <<< "$1")"; }   # видно на странице запуска без входа в GitHub
 rule() { ufw status numbered | sed -nE "s/^\[ *$1\] +//p" | tr -s ' ' | sed 's/ $//'; }
-is() { if [ "$1" = "$2" ]; then echo "ok   $1"; else echo "FAIL «$1», ждали «$2»"; fails=$((fails + 1)); fi; }
+is() { if [ "$1" = "$2" ]; then echo "ok   $1"; else echo "FAIL «$1», ждали «$2»"; note "«$1», ждали «$2»"; fails=$((fails + 1)); fi; }
 
 command -v ufw >/dev/null || { apt-get update -qq && apt-get install -y -qq ufw >/dev/null; }
 # Без IPv6 у правила нет второй половины, и удаляется оно целиком
@@ -84,7 +86,7 @@ echo 'srvbot ALL=(root) NOPASSWD: /usr/local/sbin/srvctl' > /etc/sudoers.d/srvbo
 ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"NAME","arguments":ARGS}}'
 sandbox() { systemd-run --quiet --wait --pipe --collect --uid=srvbot -p ProtectHome=read-only -p ProtectSystem=full -p PrivateTmp=yes "$@"; }
 mcp_ask() { sed -e "s#NAME#$1#" -e "s#ARGS#$2#" <<< "$ask" | sandbox sudo -n /usr/local/sbin/srvctl mcp; }
-want 0 "записано" mcp_ask write_file '{"path":"/home/site/a.txt","content":"ok"}'
+want 0 '"isError": false' mcp_ask write_file '{"path":"/home/site/a.txt","content":"ok"}'
 is "$(cat /home/site/a.txt)" ok; is "$(stat -c %U /home/site/a.txt)" srvbot-mcp
 want 0 "uid=" mcp_ask run_command '{"command":"id"}'
 want 0 "(srvbot-mcp)" mcp_ask run_command '{"command":"id"}'

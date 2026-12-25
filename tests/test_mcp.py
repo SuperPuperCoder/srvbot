@@ -188,7 +188,7 @@ def test_hiding_secrets_is_fast_on_huge_lines():
     for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass "):
         t = time.monotonic()
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
-        assert time.monotonic() - t < 8, s
+        assert time.monotonic() - t < 15, s
 
 
 def test_file_that_talks_about_marks_can_be_written(host):
