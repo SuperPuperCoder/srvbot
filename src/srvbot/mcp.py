@@ -1,0 +1,368 @@
+"""MCP-сервер: даёт ИИ доступ к этой машине по протоколу Model Context Protocol (stdio, JSON-RPC построчно).
+
+Запускается отдельным пользователем srvbot-mcp без sudo, поэтому не импортирует остальной бот: токена и ключа
+API у него нет. Настройки — /etc/srvbot/mcp.env, их пишет «bash inst.sh mcp»:
+
+    MCP_MODE=read      off — выключен, read — только чтение, full — ещё запись файлов и команды
+    MCP_DIRS=/var/www  папки, внутри которых можно читать (и писать в режиме full), через пробел
+    MCP_LOGS=0         1 — можно читать журналы служб
+
+Границы держатся на двух уровнях: права пользователя в системе и проверки ниже.
+"""
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+CONF, POLICY = "/etc/srvbot/mcp.env", "/etc/srvbot/policy"
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_OUT = 20_000
+MAX_FILE = 2_000_000
+CMD_TIMEOUT = 60
+FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc/srvbot")
+# Файлы с секретами закрыты всегда, даже если лежат в разрешённой папке
+SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.session", "id_rsa*", "id_ed25519*",
+                "id_ecdsa*", "shadow*", "gshadow*", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
+                ".*_history", "credentials*", "secrets*")
+SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials")
+SECRET_TEXT = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
+    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
+    (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
+    (re.compile(r"(?i)([\w-]*(?:password|passwd|secret|token|api_?key)[\w-]*[\"']?[ \t]*[=:][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"),
+     r"\1[скрыто]"),
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@"), r"\1[скрыто]@"),
+)
+UNIT = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
+
+
+class ToolError(Exception):
+    """Причина отказа, которую увидит модель."""
+
+
+def load_conf(path=CONF, policy=POLICY):
+    """Любая неясность в настройках трактуется в сторону меньшего доступа."""
+    raw = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                k, eq, v = line.strip().partition("=")
+                if eq and not k.startswith("#"):
+                    raw[k] = v.strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    mode = raw.get("MCP_MODE", "off")
+    if mode not in ("read", "full"):
+        mode = "off"
+    if mode == "full":   # общий рубильник ALLOW_ADMIN=0 действует и на ИИ
+        try:
+            with open(policy, encoding="utf-8") as f:
+                admin = any(line.strip() == "ALLOW_ADMIN=1" for line in f)
+        except (OSError, UnicodeDecodeError):
+            admin = False
+        mode = "full" if admin else "read"
+    dirs = []
+    for d in raw.get("MCP_DIRS", "").split():
+        real = os.path.realpath(d)
+        if os.path.isabs(d) and os.path.dirname(real) != real and not any(inside(real, r) for r in FORBIDDEN_ROOTS):
+            dirs.append(real)
+    return {"mode": mode, "dirs": dirs, "logs": raw.get("MCP_LOGS") == "1"}
+
+
+def inside(path, root):
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:   # разные диски
+        return False
+
+
+def hide_secrets(text):
+    for rx, repl in SECRET_TEXT:
+        text = rx.sub(repl, text)
+    return text
+
+
+def clip(text, limit=MAX_OUT):
+    return text if len(text) <= limit else text[:limit] + f"\n… обрезано, всего символов: {len(text)}"
+
+
+def is_secret(path):
+    parts = path.replace("\\", "/").lower().split("/")
+    return any(p in SECRET_DIRS for p in parts) or any(fnmatch.fnmatchcase(parts[-1], n) for n in SECRET_NAMES)
+
+
+class Host:
+    """Инструменты. Каждый метод возвращает текст или бросает ToolError."""
+
+    def __init__(self, conf):
+        self.conf = conf
+
+    # ---- проверка путей
+    def _check(self, real):
+        if not any(inside(real, d) for d in self.conf["dirs"]) or any(inside(real, r) for r in FORBIDDEN_ROOTS):
+            raise ToolError("путь вне разрешённых папок: " + (", ".join(self.conf["dirs"]) or "ни одна не задана"))
+        if is_secret(real):
+            raise ToolError("файл может содержать секреты, доступ закрыт")
+        return real
+
+    def _path(self, path):
+        if "\0" in path or not os.path.isabs(path):
+            raise ToolError("нужен полный путь")
+        return self._check(os.path.realpath(path))   # ссылка наружу раскрывается здесь и отклоняется
+
+    def _open(self, path):
+        real = self._path(path)
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            if os.path.exists(f"/proc/self/fd/{fd}"):   # папку могли подменить между проверкой и открытием
+                self._check(os.path.realpath(f"/proc/self/fd/{fd}"))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ToolError("это не обычный файл")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    # ---- чтение
+    def list_dir(self, path=""):
+        if not path:
+            return "Разрешённые папки:\n" + ("\n".join(self.conf["dirs"]) or "ни одна не задана")
+        rows = []
+        with os.scandir(self._path(path)) as it:
+            for e in sorted(it, key=lambda e: e.name)[:500]:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                kind = "ссылка" if e.is_symlink() else "папка" if e.is_dir(follow_symlinks=False) else f"{st.st_size} Б"
+                rows.append(f"{e.name}\t{kind}\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}")
+        return "\n".join(rows) or "пусто"
+
+    def read_file(self, path, offset=1, limit=400):
+        with self._open(path) as f:
+            size = os.fstat(f.fileno()).st_size
+            data = f.read(MAX_FILE)
+        if b"\0" in data[:4096]:
+            raise ToolError(f"двоичный файл, {size} Б")
+        lines = hide_secrets(data.decode("utf-8", "replace")).splitlines()
+        part = lines[offset - 1:offset - 1 + limit]
+        head = f"{path}: строки {offset}–{offset - 1 + len(part)} из {len(lines)}"
+        return head + (f" (прочитано только начало, файл {size} Б)" if size > MAX_FILE else "") + "\n" + "\n".join(part)
+
+    def search(self, path, text):
+        found, files, stop = [], 0, time.monotonic() + 20
+        for root, dirs, names in os.walk(self._path(path)):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv", "__pycache__", *SECRET_DIRS)]
+            for n in names:
+                if files >= 5000 or len(found) >= 100 or time.monotonic() > stop:
+                    return "\n".join(found) + "\n… поиск остановлен по лимиту, уточни папку"
+                files += 1
+                p = os.path.join(root, n)
+                try:
+                    with self._open(p) as f:
+                        data = f.read(MAX_FILE)
+                except (ToolError, OSError):
+                    continue
+                if b"\0" in data[:4096]:
+                    continue
+                for i, line in enumerate(hide_secrets(data.decode("utf-8", "replace")).splitlines(), 1):
+                    if text.lower() in line.lower():
+                        found.append(f"{p}:{i}: {line.strip()[:200]}")
+                        if len(found) >= 100:
+                            break
+        return "\n".join(found) or "ничего не найдено"
+
+    def host_status(self):
+        out = []
+        for name, path, keep in (("Система", "/etc/os-release", ("PRETTY_NAME",)), ("Память", "/proc/meminfo",
+                                 ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")), ("Аптайм", "/proc/uptime", None)):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    rows = [" ".join(line.split()) for line in f if keep is None or line.startswith(keep)]
+                out.append(f"{name}: " + "; ".join(rows))
+            except OSError:
+                continue
+        if hasattr(os, "getloadavg"):
+            out.append("Нагрузка: " + " ".join(f"{x:.2f}" for x in os.getloadavg()) + f", ядер {os.cpu_count()}")
+        for d in dict.fromkeys(["/", *self.conf["dirs"]]):
+            try:
+                u = shutil.disk_usage(d)
+                out.append(f"Диск {d}: занято {u.used / u.total:.0%}, свободно {u.free / 2 ** 30:.1f} ГиБ")
+            except OSError:
+                continue
+        return "\n".join(out)
+
+    def service_status(self, unit=""):
+        if not unit:
+            return self._run(["systemctl", "list-units", "--type=service", "--state=running,failed", "--no-pager", "--plain", "--no-legend"])
+        return self._run(["systemctl", "show", "-p", "Id,Description,ActiveState,SubState,NRestarts,ActiveEnterTimestamp,MemoryCurrent",
+                          "--", self._unit(unit)])
+
+    def service_logs(self, unit, lines=100):
+        return self._run(["journalctl", "-u", self._unit(unit), "-n", str(lines), "--no-pager", "-o", "short-iso"])
+
+    # ---- изменения (только режим full)
+    def write_file(self, path, content):
+        real = self._path(path)
+        old = os.path.exists(real)
+        if old:
+            with self._open(path) as f:
+                before = f.read(MAX_FILE + 1)
+            if len(before) > MAX_FILE:
+                raise ToolError("файл слишком большой для правки")
+            self._write(real + ".mcp-bak", before, stat.S_IMODE(os.stat(real).st_mode))
+        data = content.encode("utf-8")
+        self._write(real, data, 0o640)
+        return f"записано байт: {len(data)}" + (f", прежняя версия: {real}.mcp-bak" if old else "")
+
+    @staticmethod
+    def _write(real, data, mode):
+        """O_NOFOLLOW: по ссылке, подложенной на это имя, не пишем."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(real, flags, mode), "wb") as f:
+            f.write(data)
+
+    def run_command(self, command):
+        return self._run(["/bin/bash", "-c", command], CMD_TIMEOUT)
+
+    @staticmethod
+    def _unit(unit):
+        if not UNIT.fullmatch(unit) or unit.startswith("-"):
+            raise ToolError("недопустимое имя службы")
+        return unit
+
+    def _run(self, cmd, timeout=20):
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                             cwd=(self.conf["dirs"] or ["/"])[0], start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)   # вместе с дочерними процессами
+            p.communicate()
+            raise ToolError(f"не завершилось за {timeout} с, остановлено") from None
+        text = hide_secrets(out.decode("utf-8", "replace")).strip()
+        return (f"код возврата {p.returncode}\n" if p.returncode else "") + (text or "(пустой вывод)")
+
+
+def _tool(name, about, props=None, required=(), ro=True):
+    return {"name": name, "description": about, "annotations": {"readOnlyHint": ro, "destructiveHint": not ro},
+            "inputSchema": {"type": "object", "properties": props or {}, "required": list(required), "additionalProperties": False}}
+
+
+def _s(about, size=4096):
+    return {"type": "string", "description": about, "maxLength": size}
+
+
+def _i(about, hi):
+    return {"type": "integer", "description": about, "minimum": 1, "maximum": hi}
+
+
+READ_TOOLS = (
+    _tool("host_status", "Состояние сервера: система, память, нагрузка, диски"),
+    _tool("service_status", "Состояние службы systemd; без имени — список работающих и упавших", {"unit": _s("имя службы", 64)}),
+    _tool("list_dir", "Содержимое папки; без пути — список разрешённых папок", {"path": _s("полный путь")}),
+    _tool("read_file", "Прочитать текстовый файл по строкам", {"path": _s("полный путь"), "offset": _i("первая строка", 10 ** 7),
+          "limit": _i("сколько строк", 2000)}, ["path"]),
+    _tool("search", "Найти текст в файлах папки", {"path": _s("полный путь к папке"), "text": _s("что искать", 200)}, ["path", "text"]),
+)
+LOG_TOOL = _tool("service_logs", "Последние строки журнала службы", {"unit": _s("имя службы", 64), "lines": _i("сколько строк", 500)},
+                 ["unit"])
+FULL_TOOLS = (
+    _tool("write_file", "Записать файл целиком; прежняя версия сохраняется рядом", {"path": _s("полный путь"),
+          "content": _s("новое содержимое", 500_000)}, ["path", "content"], ro=False),
+    _tool("run_command", "Выполнить команду bash без прав root", {"command": _s("команда")}, ["command"], ro=False),
+)
+
+
+def tools_for(conf):
+    if conf["mode"] == "off":
+        return {}
+    tools = [*READ_TOOLS, *([LOG_TOOL] if conf["logs"] else []), *(FULL_TOOLS if conf["mode"] == "full" else [])]
+    return {t["name"]: t for t in tools}
+
+
+def check_args(schema, args):
+    if not isinstance(args, dict):
+        raise ToolError("аргументы должны быть объектом")
+    props = schema["properties"]
+    if extra := set(args) - set(props):
+        raise ToolError("неизвестные аргументы: " + ", ".join(sorted(map(str, extra))))
+    if missing := [k for k in schema["required"] if k not in args]:
+        raise ToolError("не хватает аргументов: " + ", ".join(missing))
+    for k, v in args.items():
+        p = props[k]
+        if p["type"] == "string" and not (isinstance(v, str) and len(v) <= p["maxLength"]):
+            raise ToolError(f"{k}: нужна строка до {p['maxLength']} символов")
+        if p["type"] == "integer" and not (type(v) is int and p["minimum"] <= v <= p["maximum"]):
+            raise ToolError(f"{k}: нужно целое число {p['minimum']}–{p['maximum']}")
+    return args
+
+
+class Server:
+    def __init__(self, conf):
+        self.tools, self.host = tools_for(conf), Host(conf)
+
+    def call(self, name, args):
+        try:
+            text, bad = clip(getattr(self.host, name)(**check_args(self.tools[name]["inputSchema"], args))), False
+        except ToolError as e:
+            text, bad = str(e), True
+        except PermissionError:
+            text, bad = "нет прав: пользователю srvbot-mcp этот путь закрыт", True
+        except (OSError, ValueError) as e:
+            text, bad = f"не получилось: {getattr(e, 'strerror', None) or e}", True
+        return {"content": [{"type": "text", "text": text}], "isError": bad}
+
+    def handle(self, m):
+        """Запрос → ответ; уведомление → None."""
+        if not isinstance(m, dict) or not isinstance(m.get("method"), str):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        if "id" not in m:
+            return None
+        method, p = m["method"], m.get("params") if isinstance(m.get("params"), dict) else {}
+        reply = {"jsonrpc": "2.0", "id": m["id"]}
+        if method == "initialize":
+            v = p.get("protocolVersion")
+            reply["result"] = {"protocolVersion": v if v in PROTOCOLS else PROTOCOLS[0], "capabilities": {"tools": {}},
+                               "serverInfo": {"name": "srvbot", "version": "1"}}
+        elif method == "ping":
+            reply["result"] = {}
+        elif method == "tools/list":
+            reply["result"] = {"tools": list(self.tools.values())}
+        elif method == "tools/call" and isinstance(p.get("name"), str) and p["name"] in self.tools:
+            reply["result"] = self.call(p["name"], p.get("arguments") or {})
+        elif method == "tools/call":
+            reply["error"] = {"code": -32602, "message": "Unknown tool"}
+        else:
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+        return reply
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--conf", default=CONF)
+    ap.add_argument("--policy", default=POLICY)
+    a = ap.parse_args()
+    srv = Server(load_conf(a.conf, a.policy))
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        try:
+            out = srv.handle(json.loads(line))
+        except (ValueError, RecursionError):
+            out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        if out is not None:
+            sys.stdout.buffer.write(json.dumps(out).encode() + b"\n")   # ASCII: кодировка терминала не важна
+            sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__":
+    main()

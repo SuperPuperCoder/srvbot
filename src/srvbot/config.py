@@ -141,6 +141,7 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 UPD_SUMMARY = "/var/lib/vps-autoupdate/last-run.txt"
 REBOOT_FLAG = "/var/run/reboot-required"
 SRVCTL = ["sudo", "-n", "/usr/local/sbin/srvctl"]
+MCP_CMD = ["sudo", "-n", "-u", "srvbot-mcp", "/usr/local/bin/srvbot-mcp"]   # без root, см. mcp.py
 HOST = socket.gethostname()
 SESSION_TTL = 15 * 60
 EXEC_TIMEOUT = 120

@@ -19,6 +19,7 @@
 #    bash inst.sh pin             сменить PIN
 #    bash inst.sh services        выбрать свои службы и порт веб-панели
 #    bash inst.sh ai [off]        по желанию: чат с нейросетью (адрес API, ключ, модель)
+#    bash inst.sh mcp [off]       по желанию: доступ ИИ к серверу (только чтение или полный, без root)
 #    bash inst.sh ipv4 on|off     весь сервер предпочитает IPv4 (по умолчанию on)
 #    bash inst.sh uninstall       удалить srvbot
 #
@@ -39,6 +40,10 @@ readonly BOTS_D=$CONF_DIR/bots.d               # реестр ботов
 readonly BACKUPS=/var/backups/srvbot           # прошлые версии srvbot
 readonly KEEP_BACKUPS=3
 readonly SRVCTL=/usr/local/sbin/srvctl
+readonly MCP_USER=srvbot-mcp                  # от его имени ИИ смотрит сервер: без sudo и без секретов бота
+readonly MCP_BIN=/usr/local/bin/srvbot-mcp
+readonly MCP_CONF=$CONF_DIR/mcp.env
+readonly MCP_SUDO=/etc/sudoers.d/srvbot-mcp
 readonly AUTOUPD=/usr/local/sbin/vps-autoupdate.sh
 readonly UNIT_DIR=/etc/systemd/system
 readonly GAI_CONF=/etc/gai.conf
@@ -817,6 +822,7 @@ mode_status() {
   installed || die "srvbot не установлен"
   echo "srvbot: версия $(payload_version "$(code_dir)") · $(systemctl is-active srvbot)"
   echo "терминал/админ-действия: $(grep -sq '^ALLOW_ADMIN=1' "$POLICY" && echo разрешены || echo запрещены)"
+  echo "доступ ИИ к серверу: $(sed -n 's/^MCP_MODE=//p' "$MCP_CONF" 2>/dev/null | grep . || echo off)"
   echo "автообновление: $(systemctl show -p NextElapseUSecRealtime --value vps-autoupdate.timer 2>/dev/null || echo ?)"
   echo "бэкапов srvbot: $(ls -1d "$BACKUPS"/*/ 2>/dev/null | wc -l)"
   echo; echo "Боты ($BOTS_D):"
@@ -978,6 +984,80 @@ mode_ai() {
   systemctl restart srvbot && wait_active srvbot 20 && ok "ИИ подключён: $model. Проверь в боте: /ai привет"
 }
 
+# Пользователь, запускалка и право бота запускать её (и только её) от имени этого пользователя
+setup_mcp_user() {
+  id "$MCP_USER" >/dev/null 2>&1 \
+    || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$MCP_USER"
+  put_file "$MCP_BIN" 755 <<EOF
+#!/bin/sh
+exec $APP/.venv/bin/python -I $APP/src/srvbot/mcp.py
+EOF
+  local tmp
+  tmp=$(mktemp)
+  echo "srvbot ALL=($MCP_USER) NOPASSWD: $MCP_BIN \"\"" > "$tmp"
+  visudo -cqf "$tmp" || die "ошибка в правиле sudo"
+  put_file "$MCP_SUDO" 440 < "$tmp"
+  rm -f "$tmp"
+}
+
+remove_mcp_user() {
+  rm -f "$MCP_SUDO" "$MCP_BIN" "$MCP_CONF"
+  userdel "$MCP_USER" 2>/dev/null || true
+}
+
+# Печатает настоящий путь папки, если её можно открыть ИИ
+mcp_dir() {
+  local d
+  [[ $1 =~ ^/[A-Za-z0-9._/-]+$ && $1 != *..* ]] || { warn "$1: нужен полный путь без пробелов" >&2; return 1; }
+  d=$(realpath -e -- "$1" 2>/dev/null) && [ -d "$d" ] || { warn "$1: такой папки нет" >&2; return 1; }
+  case $d/ in
+    //|/proc/*|/sys/*|/dev/*|/run/*|/etc/srvbot/*|/etc/ssh/*|/root/.ssh/*) warn "$d: эту папку открывать нельзя" >&2; return 1 ;;
+  esac
+  echo "$d"
+}
+
+mode_mcp() {
+  installed || die "srvbot не установлен"
+  if [ "${1:-}" = off ]; then
+    remove_mcp_user
+    ok "доступ ИИ к серверу закрыт, пользователь $MCP_USER удалён"
+    return 0
+  fi
+  [ -t 0 ] || die "нужен интерактивный терминал"
+  [ -f "$APP/src/srvbot/mcp.py" ] || die "нужна версия 4.1 или новее: bash inst.sh update"
+  local mode=read logs=0 cur d real dirs=() a
+  cur=$(sed -n 's/^MCP_DIRS=//p' "$MCP_CONF" 2>/dev/null || true)
+  echo "ИИ будет работать от отдельного пользователя $MCP_USER: без root и sudo, токен и ключ API ему не видны."
+  warn "Всё, что ИИ прочитает, уходит на адрес API: $(get_conf AI_BASE_URL "$AI_URL_DEFAULT")"
+  read -rp "Папки, которые ему открыть, через пробел (Enter — ${cur:-никакие}, «-» — никакие): " a
+  case $a in "") a=$cur ;; -) a="" ;; esac
+  for d in $a; do real=$(mcp_dir "$d") && dirs+=("$real"); done
+  read -rp "Разрешить читать журналы служб? [y/N] " a
+  if [[ $a =~ ^[YyДд]$ ]]; then logs=1; fi
+  echo "Режим: 1 — только чтение; 2 — полный: ещё запись файлов и команды без root, каждое действие ты подтверждаешь."
+  read -rp "Режим [1]: " a
+  case $a in ""|1) ;; 2) mode=full ;; *) die "нужно 1 или 2" ;; esac
+
+  setup_mcp_user
+  if [ "$logs" = 1 ]; then usermod -aG systemd-journal "$MCP_USER"
+  else gpasswd -d "$MCP_USER" systemd-journal >/dev/null 2>&1 || true; fi
+  put_file "$MCP_CONF" 644 <<EOF
+# Доступ ИИ к серверу. Менять: bash inst.sh mcp
+MCP_MODE=$mode
+MCP_DIRS=${dirs[*]:-}
+MCP_LOGS=$logs
+EOF
+  for d in "${dirs[@]}"; do
+    runuser -u "$MCP_USER" -- test -r "$d" -a -x "$d" \
+      || warn "$d: у $MCP_USER нет прав на чтение. Открыть: setfacl -R -m u:$MCP_USER:rX $d (и :x на папки выше)"
+  done
+  # проверяем тем же путём, каким ходит бот
+  a=$(echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | runuser -u srvbot -- sudo -n -u "$MCP_USER" "$MCP_BIN" 2>/dev/null || true)
+  [[ $a == *'"host_status"'* ]] || die "сервер MCP не ответил: проверь sudo и $MCP_CONF"
+  ok "доступ ИИ: $([ "$mode" = full ] && echo "полный, без root" || echo "только чтение") · папки: ${dirs[*]:-никакие} · журналы: $([ "$logs" = 1 ] && echo да || echo нет)"
+  [ -n "$(get_conf AI_API_KEY "")" ] || echo "   Сам ИИ ещё не подключён: bash inst.sh ai"
+}
+
 mode_reconfigure() {
   installed || die "srvbot не установлен"
   step_config new
@@ -990,6 +1070,7 @@ mode_uninstall() {
   rm -f "$UNIT_DIR/srvbot.service" "$UNIT_DIR"/vps-autoupdate.{service,timer}
   rm -rf "$UNIT_DIR/vps-autoupdate.timer.d"
   rm -f /etc/sudoers.d/srvbot "$SRVCTL" "$AUTOUPD"
+  remove_mcp_user
   rm -rf "$APP" /var/lib/srvbot
   gai_remove_rule
   userdel srvbot 2>/dev/null || true
@@ -998,7 +1079,7 @@ mode_uninstall() {
   echo "   Удалить и их: rm -r $CONF_DIR $BACKUPS"
 }
 
-usage() { sed -n '3,27p' "${BASH_SOURCE[0]}" | sed 's/^#  \{0,1\}//'; }
+usage() { sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^#  \{0,1\}//'; }
 
 main() {
   [ "$(id -u)" = 0 ] || die "запусти от root: sudo bash inst.sh"
@@ -1020,6 +1101,7 @@ main() {
     pin)         mode_pin ;;
     services)    mode_services ;;
     ai)          mode_ai "${2:-}" ;;
+    mcp)         mode_mcp "${2:-}" ;;
     ipv4)        mode_ipv4 "${2:-}" ;;
     uninstall)   mode_uninstall ;;
     help|-h|--help) usage ;;

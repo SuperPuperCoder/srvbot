@@ -1,24 +1,35 @@
-"""Чат с нейросетью. В API уходит только то, что написал сам пользователь: данные сервера не передаются."""
+"""Чат с нейросетью. Если владелец включил MCP, ИИ сам смотрит сервер, а изменения делает только после кнопки «✅ Да»."""
+import secrets
+import threading
 from urllib.parse import urlsplit
 
 from ..auth import sess
 from ..config import AI_MODEL, AI_URL
 from ..router import command, route
-from ..services import ai
+from ..services import ai, mcp
 from ..text import chunks, esc
 from ..tg import BACK, bg, bot, kb, safe, send, show
+from ..validators import BadInput
 
 ROWS = [[("🆕 Новый диалог", "ai:new"), ("🚪 Выйти", "ai:off")], [BACK]]
 SETUP = ("🧠 <b>ИИ не настроен</b>\nЗапусти на сервере <code>bash inst.sh ai</code> — он спросит адрес API, "
          "ключ и модель.")
+ACCESS = {
+    "off": "🔌 Доступа к серверу у ИИ нет. Включить: <code>bash inst.sh mcp</code>",
+    "read": "👁 ИИ читает разрешённые папки и состояние сервера, менять ничего не может",
+    "full": "✍️ ИИ читает сервер, пишет файлы и запускает команды без root — каждое изменение после твоего «Да» и PIN"}
+APPROVE_WAIT = 180
+_approvals = {}
 
 
 def intro(uid):
-    n = len(sess(uid)["ai_hist"]) // 2
+    n, mode = len(sess(uid)["ai_hist"]) // 2, mcp.mode()
     return (f"🧠 <b>ИИ</b> · <code>{esc(AI_MODEL)}</code>\nAPI: {esc(urlsplit(AI_URL).netloc)}\n\n"
             "Пиши вопрос обычным сообщением, я помню разговор"
             + (f" (вопросов в памяти: {n})" if n else "") + ".\n"
-            "⚠️ Сообщения уходят на этот API: не присылай пароли и ключи.\n/exit — выйти.")
+            f"{ACCESS[mode]}\n"
+            "⚠️ На этот API уходят твои сообщения" + ("" if mode == "off" else " и всё, что ИИ прочитает на сервере")
+            + ": не присылай пароли и ключи.\n/exit — выйти.")
 
 
 @route("ai")
@@ -73,12 +84,74 @@ def ask_ai(cid, uid, question):
         raise
 
 
+def _what(name, args):
+    return f"{name} " + str(args.get("command") or args.get("path") or args.get("unit") or "")
+
+
+def ask_approval(cid, name, args):
+    """Показывает, что именно ИИ хочет сделать, и ждёт кнопку. Нет ответа — значит нет."""
+    n, item = secrets.token_hex(6), {"done": threading.Event(), "ok": False}
+    _approvals[n] = item
+    rows = [[("✅ Да", f"ai:ok:{n}"), ("❌ Нет", f"ai:no:{n}")]]
+    body = [args.get("command", "")] if name == "run_command" else [str(args.get("path", "")), str(args.get("content", ""))]
+    try:
+        text = "\n".join(map(str, body)) or "(пусто)"
+        # целиком: обрезанный хвост нельзя было бы проверить; &, < и кавычки в HTML длиннее, для них режем мельче
+        parts = chunks(text, 3000 if len(esc(text)) < len(text) * 1.2 else 600)
+        if len(parts) > 6 or any(len(esc(p)) > 3800 for p in parts):
+            send(cid, "⚠️ ИИ хотел записать слишком большой файл, я отказал: проверить его в чате нельзя.")
+            return False
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            send(cid, ("✋ <b>ИИ хочет " + ("выполнить команду" if name == "run_command" else "записать файл") + "</b>\n" if i == 0 else "")
+                 + f"<pre>{esc(part)}</pre>" + ("\nРазрешить?" if last else ""), kb(rows) if last else None)
+        item["done"].wait(APPROVE_WAIT)
+        return item["ok"]
+    finally:
+        _approvals.pop(n, None)
+
+
+def _decide(n, ok):
+    item = _approvals.pop(n, None)
+    if item is None:
+        raise BadInput("Запрос ИИ уже не ждёт ответа.")
+    item["ok"] = ok
+    item["done"].set()
+
+
+@route("ai:ok", str, pin=True)
+def approve(ctx, n):
+    _decide(n, True)
+    ctx.show("✅ Разрешено, выполняю.")
+
+
+@route("ai:no", str)
+def refuse(ctx, n):
+    _decide(n, False)
+    ctx.show("❌ Отказано, ИИ это не сделает.")
+
+
+def _ask_with_host(m, asked):
+    if mcp.mode() == "off":
+        return ai.ask(asked)
+    seen = []
+
+    def on_tool(name, args):
+        seen.append(_what(name, args))
+        safe(show, m, "🔎 Смотрю: <code>" + esc(seen[-1][:300]) + "</code>")
+    try:
+        with mcp.Session() as host:
+            return ai.ask(asked, host, lambda name, args: ask_approval(m.chat.id, name, args), on_tool)
+    except mcp.MCPError as e:
+        raise ai.AIError(str(e)) from None
+
+
 def _answer(m, uid, question):
     s = sess(uid)
     hist = s["ai_hist"]
     try:
         asked = hist + [{"role": "user", "content": question}]
-        answer = ai.ask(asked)
+        answer = _ask_with_host(m, asked)
         if s["ai_hist"] is hist:   # пока ждали ответ, могли нажать «Новый диалог»
             s["ai_hist"] = ai.trim(asked + [{"role": "assistant", "content": answer}])
         first, *rest = chunks(answer)

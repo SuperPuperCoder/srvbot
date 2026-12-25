@@ -44,7 +44,7 @@ def test_stranger_gets_nothing(bot, calls):
 def test_dangerous_routes_require_pin():
     """Список менять осознанно: всё, что даёт root, обязано быть под PIN."""
     must = {"files", "fd", "ff", "fv", "fg", "fe", "fr", "fu", "fgo", "term", "tq", "ask:kill", "ask:svca", "da", "dock:prune",
-            "dpu", "dpr", "fw:allow", "fw:deny", "fw:only", "fw:ban", "fw:del", "fwd"}
+            "dpu", "dpr", "fw:allow", "fw:deny", "fw:only", "fw:ban", "fw:del", "fwd", "ai:ok"}
     assert {k for k, r in router.ROUTES.items() if r.pin} == must
     assert {k for k, a in router.ACTIONS.items() if not a.pin} == {"svc", "clean", "update", "reboot"}
     assert {k for k, i in router.INPUTS.items() if not i.pin} == {"tool"}

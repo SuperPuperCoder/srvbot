@@ -32,7 +32,7 @@ def test_zip_is_complete_and_reproducible(tmp_path):
     a, b = build.build(tmp_path / "a.zip"), build.build(tmp_path / "b.zip")
     assert a[2] == b[2]
     names = set(zipfile.ZipFile(a[0]).namelist())
-    assert {"src/srvbot/__main__.py", "src/srvbot/routes/ai.py", "scripts/srvctl", "scripts/vps-autoupdate.sh"} <= names
+    assert {"src/srvbot/__main__.py", "src/srvbot/mcp.py", "src/srvbot/routes/ai.py", "scripts/srvctl", "scripts/vps-autoupdate.sh"} <= names
     assert not any("env" in n or "old" in n for n in names)
 
 
@@ -87,6 +87,17 @@ def test_srvctl_reads_user_choice(tmp_path):
         assert "недопустимая служба" in srvctl("svc", "stop", unit).stdout
     (tmp_path / "config.env").write_text("PANEL_PORT=\n", encoding="utf-8")
     assert "панель" not in srvctl("audit").stdout
+
+
+@pytest.mark.skipif(not BASH, reason="нужен bash")
+def test_mcp_dirs_are_checked_by_installer(tmp_path):
+    text = (ROOT / "inst.sh").read_text(encoding="utf-8")
+    fn = text[text.index("mcp_dir() {"):text.index("mode_mcp() {")]
+    (tmp_path / "t.sh").write_text("warn() { echo \"$*\"; }\n" + fn + 'for d in "$@"; do mcp_dir "$d" 2>/dev/null || echo "НЕТ $d"; done\n',
+                                   encoding="utf-8", newline="\n")
+    r = subprocess.run([BASH, "t.sh", "/usr/bin", "/", "/../etc", "usr", "/no/such", "/proc", "/usr;id"], cwd=tmp_path, capture_output=True,
+                       text=True, encoding="utf-8")
+    assert r.stdout.split("\n")[:-1] == ["/usr/bin", "НЕТ /", "НЕТ /../etc", "НЕТ usr", "НЕТ /no/such", "НЕТ /proc", "НЕТ /usr;id"]
 
 
 HARNESS = r'''

@@ -1,48 +1,11 @@
 """Клиент проверяется на настоящем SDK и локальном HTTP-сервере вместо API."""
-import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
 import pytest
 
-from conftest import ADMIN
+from conftest import ADMIN, message
 from srvbot import auth
 from srvbot.services import ai
 
 pytest.importorskip("anthropic")
-
-
-def message(text="ответ", **kw):
-    return {"id": "m", "type": "message", "role": "assistant", "model": "x", "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": {"input_tokens": 1, "output_tokens": 1}, "content": [{"type": "text", "text": text}], **kw}
-
-
-@pytest.fixture
-def api(monkeypatch):
-    class Api:
-        status, body, ctype, seen = 200, message(), "application/json", []
-    Api.seen = []
-
-    class H(BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            Api.seen.append((self.path, dict(self.headers), body))
-            data = Api.body if isinstance(Api.body, bytes) else json.dumps(Api.body).encode()
-            self.send_response(Api.status)
-            self.send_header("content-type", Api.ctype)
-            self.send_header("content-length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *a):
-            pass
-    srv = HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
-    monkeypatch.setattr(ai, "AI_URL", f"http://127.0.0.1:{srv.server_port}")
-    monkeypatch.setattr(ai, "_client", None)
-    yield Api
-    srv.shutdown()
-    srv.server_close()
 
 
 def test_request_format(api):
