@@ -134,7 +134,7 @@ sudo bash inst.sh ai
 
 | Настройка | Пример |
 |---|---|
-| `AI_BASE_URL` | `https://smertapi.top/v1` |
+| `AI_BASE_URL` | ссылка |
 | `AI_API_KEY` | твой ключ |
 | `AI_MODEL` | `claude-sonnet-5-5` |
 
