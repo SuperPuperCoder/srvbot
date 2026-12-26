@@ -5,13 +5,24 @@ import os
 import re
 import threading
 
+import psutil
+
 from .config import NOTIFY_SSH, REPORT_TIME, STATE_FILE
 
 log = logging.getLogger("srvbot")
 state_lock = threading.Lock()
 
-DEFAULTS = {"report_time": REPORT_TIME, "report_on": True, "n_ssh": NOTIFY_SSH, "n_res": True, "n_svc": True,
+DEFAULTS = {"report_time": REPORT_TIME, "report_on": True, "n_ssh": NOTIFY_SSH, "n_res": True, "n_svc": True, "n_ver": True,
             "upd_time": "04:30"}
+
+
+def boot_id():
+    """Одна и та же строка до перезагрузки сервера."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return str(round(psutil.boot_time() / 60))
 
 
 def _num(v):

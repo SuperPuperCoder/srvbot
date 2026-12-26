@@ -40,7 +40,7 @@ def test_versions_match_installer():
     inst = (ROOT / "inst.sh").read_text(encoding="utf-8")
     proj = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     pins = re.findall(r'"([A-Za-z]+==[0-9.]+)"', proj)
-    assert len(pins) == 2 and all(f'"{p}"' in inst for p in pins)
+    assert len(pins) == 3 and all(f'"{p}"' in inst for p in pins)
 
 
 def test_deploy_commands():
@@ -89,6 +89,12 @@ def test_srvctl_reads_user_choice(tmp_path):
     assert "панель" not in srvctl("audit").stdout
 
 
+def test_update_source_is_the_same_everywhere():
+    """Бот смотрит версию и srvctl скачивает её из одного репозитория."""
+    from srvbot.config import REPO
+    assert f"\nRELEASES=https://github.com/{REPO}/releases/download " in (ROOT / "scripts/srvctl").read_text(encoding="utf-8")
+
+
 @pytest.mark.skipif(not BASH, reason="нужен bash")
 def test_mcp_dirs_are_checked_by_installer(tmp_path):
     text = (ROOT / "inst.sh").read_text(encoding="utf-8")
@@ -107,7 +113,7 @@ cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCT
   -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e "s#^readonly CONF_DIR=.*#CONF_DIR=$1/etc#" -e '/^main "\$@"/d' inst.sh > lib.sh
 mkdir -p app sbin units
 . ./lib.sh
-chown() { :; }; systemctl() { :; }; wait_active() { return 0; }
+chown() { :; }; systemctl() { :; }; wait_active() { BAD=(); }
 install() { shift 3; [[ $1 == /var/lib/* ]] || mkdir -p "$@"; }   # install -d -m 700 …: в Windows права не меняются
 python3() { "$PY" "$@"; }
 yes() { "$@" || { echo "ОЖИДАЛОСЬ ДА: $*"; exit 1; }; }
@@ -161,6 +167,23 @@ systemctl() { echo "$*" >> sys.log; }
 rm() { [[ "$*" == *" /etc/"* ]] || command rm "$@"; }   # настоящую систему тест не трогает
 : > etc/config.env; BOT_UNITS=(); step_autoupdate; yes [ "$NEW_TIMER" = 1 ]; step_start >/dev/null; yes grep -q 'enable.*autoupdate' sys.log
 : > sys.log; NEW_TIMER=0; step_autoupdate; step_start >/dev/null; no grep -q 'enable.*autoupdate' sys.log
+# папка бота: новую закрываем, при обновлении не трогаем, а ту, что раздаёт веб-сервер, — никогда
+sed -n '/^web_serves()/p' lib.sh | sed 's#"${WEB_CONF\[@\]}"#web#' > ws.sh; . ./ws.sh; mkdir -p web
+bot_ids() { echo demo; }; B_SECRETS=""; BOT_OWNER=""; chmod() { echo "$*" >> ch.log; }
+step_secrets >/dev/null; no [ -e ch.log ]
+step_secrets other >/dev/null; no [ -e ch.log ]
+step_secrets demo >/dev/null; yes grep -qx "700 $PWD/opt/demo" ch.log
+command rm ch.log; echo "root $PWD/opt/demo-2;" > web/site; step_secrets all >/dev/null; yes grep -q '^700' ch.log
+command rm ch.log; echo "root $PWD/opt/demo/static;" > web/site; step_secrets all >/dev/null 2>&1; no grep -q 700 ch.log
+unset -f chmod
+# служба, падающая по кругу, рабочей не считается, хотя между падениями active
+eval "$(sed -n '/^wait_active() {/,/^}/p;/^restarts()/p' lib.sh)"
+sleep() { :; }; echo 0 > n
+systemctl() { case "$1 ${!#}" in "show loop") echo x >> n; wc -l < n ;; show*) echo 0 ;; *" dead") return 1 ;; esac; }
+yes wait_active good fine; no wait_active good loop dead; yes [ "${BAD[*]}" = "loop dead" ]
+# второе имя службы заменяется настоящим
+systemctl() { [ "$1" != show ] || case "${!#}" in sshd.service) echo ssh.service ;; *) echo "${!#}" ;; esac; }
+ask_services <<< $'sshd ssh nginx\n-' >/dev/null; yes grep -qx 'MANAGED_UNITS=ssh nginx' etc/config.env
 who() { OWNER=$1; ask_bot_user "$2" demo <<< "${3:-}" >/dev/null; echo "${BOT_USER:-root}"; }
 yes [ "$(who root /opt/demo)" = bot-demo ]; yes [ "$(who alice /opt/demo)" = alice ]
 yes [ "$(who root /root/demo)" = root ]; yes [ "$(who root /opt)" = root ]; yes [ "$(who root /opt/demo root)" = root ]

@@ -1,5 +1,5 @@
 """Службы systemd и их логи."""
-from ..auth import confirm_kb
+from ..auth import confirm_kb, require_unlock
 from ..config import MANAGED
 from ..router import action, ref, route
 from ..services.systemd import ICON, list_services, unit_detail, units_show
@@ -12,6 +12,7 @@ ACT_RU = {"start": "запустить", "stop": "остановить", "restar
 PAGE = 8
 UNIT = ref(("🤖 Службы", "sv"))
 ACT = choice(*ACT_RU)
+OWN_LOGS = ["fail2ban", "srvbot", "ssh", "vps-autoupdate"]   # вместе со своими службами открываются без PIN
 
 
 def svc_list_screen(msg, flt, page):
@@ -53,7 +54,7 @@ def unit_screen(msg, u):
     lock = "" if u in MANAGED else " 🔒"
     rows = [[("▶️ Старт" + lock, f"{pfx}:start:{k}"), ("⏹ Стоп" + lock, f"{pfx}:stop:{k}"),
              ("🔁 Рестарт" + lock, f"{pfx}:restart:{k}")],
-            [("📜 Лог", f"lg:{k}"), ("🔄", f"su:{k}"), ("⬅️ Службы", "sv")]]
+            [("📜 Лог" + ("" if u in OWN_LOGS else lock), f"lg:{k}"), ("🔄", f"su:{k}"), ("⬅️ Службы", "sv")]]
     if u == "srvbot":
         rows = rows[1:]
     show(msg, text, kb(rows))
@@ -65,11 +66,14 @@ def services(ctx):
     st = units_show(MANAGED)
     rows = [[(f"{ICON.get(st.get(u, {}).get('ActiveState'), '⚪')} {u}", f"su:{rk(u)}")]
             for u in MANAGED if st.get(u, {}).get("LoadState") == "loaded"]
+    lost = [u for u in MANAGED if st.get(u, {}).get("LoadState") != "loaded"]
     rows += [[("▶️ Работающие", "svl:run:0"), ("🔴 Упавшие", "svl:fail:0"), ("📋 Все", "svl:all:0")],
              [("🐳 Docker", "dock"), ("🔄", "sv"), BACK]]
     ctx.show(f"🤖 <b>Службы</b>\nРаботают: {sum(1 for s in allu if s[3] == 'running')} · "
              f"упавших: {sum(1 for s in allu if s[2] == 'failed')} · всего {len(allu)}\n\n"
              f"⭐ Твои службы — управление без PIN, остальные 🔒 — после PIN."
+             + (f"\n\n⚠️ Не найдены и не отслеживаются: <b>{esc(', '.join(lost))}</b>. Исправить имена: "
+                "<code>bash inst.sh services</code> на сервере." if lost else "")
              + ("" if MANAGED else "\nВыбрать свои: <code>bash inst.sh services</code> на сервере."), rows)
 
 
@@ -85,16 +89,20 @@ def service(ctx, unit):
 
 @route("lg", UNIT)
 def service_log(ctx, unit):
-    _, out = run(["journalctl", "-u", unit, "-n", "50", "--no-pager", "-o", "short"], 30)
+    # в журнале чужой программы могут быть пароли и личные данные
+    if unit not in MANAGED + OWN_LOGS and not require_unlock(ctx.msg, ctx.uid, ctx.data):
+        return
+    name = unit_detail(unit).get("Id") or unit   # по второму имени (sshd) journalctl ничего не находит
+    _, out = run(["journalctl", "-u", name, "-n", "50", "--no-pager", "-o", "short"], 30)
     send(ctx.cid, f"📜 <b>{esc(unit)}</b>\n" + pre(ANSI.sub("", out) or "пусто"))
 
 
 @route("logs")
 def logs(ctx):
-    st = units_show(MANAGED + ["fail2ban", "srvbot", "ssh", "vps-autoupdate"])
-    names = [u for u, i in st.items() if i.get("LoadState") == "loaded"]
+    st = units_show(MANAGED + OWN_LOGS)
+    names = list({i.get("Id", u): u for u, i in st.items() if i.get("LoadState") == "loaded"}.values())
     rows = [[(u, f"lg:{rk(u)}") for u in names[i:i + 2]] for i in range(0, len(names), 2)]
-    ctx.show("📜 Логи какой службы показать?\nЛюбую другую — через 🤖 Службы → 📋 Все.", rows + [[BACK]])
+    ctx.show("📜 Логи какой службы показать?\nЛюбую другую — через 🤖 Службы → 📋 Все (после PIN).", rows + [[BACK]])
 
 
 def ask_service(ctx, kind, act, unit):

@@ -33,7 +33,7 @@ CMD_TIMEOUT = 60
 FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc/srvbot")
 # Файлы с секретами закрыты всегда, даже если лежат в разрешённой папке
 SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.session", "id_rsa*", "id_ed25519*",
-                "id_ecdsa*", "shadow*", "gshadow*", ".netrc", ".envrc", ".my.cnf", "*htpasswd",
+                "id_ecdsa*", "shadow", "shadow-", "gshadow", "gshadow-", ".netrc", ".envrc", ".my.cnf", "*htpasswd",
                 "kubeconfig*", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
                 ".*_history", "credentials*", "secrets*")
 # Копия секретного файла — тоже секрет: config.env.bak-20260101-120000, .env~, server.key.old

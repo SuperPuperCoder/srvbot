@@ -4,11 +4,12 @@ from ..router import action, ref, route
 from ..shell import srvctl
 from ..text import ANSI, esc, pre
 from ..tg import BACK, kb, rk, send, show
-from ..validators import BadInput, choice
+from ..validators import BadInput, choice, integer
 
 DSTATE = {"running": "🟢", "exited": "⚪", "paused": "🟡", "restarting": "🟡", "dead": "🔴", "created": "⚪"}
 DACT_RU = {"start": "запустить", "stop": "остановить", "restart": "перезапустить", "rm": "удалить"}
 CONTAINER = ref(("🐳 Docker", "dock"))
+PAGE = 20   # Telegram: до 100 кнопок под сообщением
 DOCK_BACK = [[("⬅️ Docker", "dock"), BACK]]
 
 
@@ -27,12 +28,17 @@ def dock_list():
     return res
 
 
-def dock_screen(msg):
+def dock_screen(msg, page=0):
     cs = dock_list()
     if cs is None:
         show(msg, "🐳 Docker не установлен.", kb([[BACK]]))
         return
-    rows = [[(f"{DSTATE.get(c['state'], '⚪')} {c['name'][:30]}", f"dc:{rk(c['name'])}")] for c in cs]
+    pages = max(1, (len(cs) + PAGE - 1) // PAGE)
+    page = min(page, pages - 1)
+    rows = [[(f"{DSTATE.get(c['state'], '⚪')} {c['name'][:30]}", f"dc:{rk(c['name'])}")] for c in cs[page * PAGE:(page + 1) * PAGE]]
+    if pages > 1:
+        rows.append([("◀️", f"dock:p:{max(0, page - 1)}"), (f"{page + 1}/{pages}", f"dock:p:{page}"),
+                     ("▶️", f"dock:p:{min(pages - 1, page + 1)}")])
     rows += [[("📊 Нагрузка", "dock:stats"), ("💾 Место", "dock:df")],
              [("🧹 Удалить мусор 🔒", "dock:prune"), ("🔄", "dock"), BACK]]
     run_n = sum(1 for c in cs if c["state"] == "running")
@@ -60,12 +66,17 @@ def dock_detail(msg, name):
             f"Порты: {esc(ports.strip() or '—')}{st}")
     acts = [("⏹ Стоп 🔒", f"da:stop:{k}"), ("🔁 Рестарт 🔒", f"da:restart:{k}")] if state == "running" \
         else [("▶️ Старт 🔒", f"da:start:{k}"), ("🗑 Удалить 🔒", f"da:rm:{k}")]
-    show(msg, text, kb([acts, [("📜 Логи", f"dl:{k}"), ("🔄", f"dc:{k}"), ("⬅️ Docker", "dock")]]))
+    show(msg, text, kb([acts, [("📜 Логи 🔒", f"dl:{k}"), ("🔄", f"dc:{k}"), ("⬅️ Docker", "dock")]]))
 
 
 @route("dock")
 def docker(ctx):
     dock_screen(ctx.msg)
+
+
+@route("dock:p", integer())
+def docker_page(ctx, page):
+    dock_screen(ctx.msg, page)
 
 
 @route("dock:stats", slow=True)
@@ -92,7 +103,7 @@ def container(ctx, name):
     dock_detail(ctx.msg, name)
 
 
-@route("dl", CONTAINER, slow=True)
+@route("dl", CONTAINER, pin=True, slow=True)   # в логах бывают пароли и личные данные
 def container_log(ctx, name):
     _, out = srvctl("dlogs", name, timeout=30)
     send(ctx.cid, f"📜 <b>{esc(name)}</b>\n" + pre(ANSI.sub("", out) or "пусто"))

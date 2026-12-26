@@ -30,7 +30,8 @@ def updates_text():
 @route("upd")
 def updates(ctx):
     ctx.show(updates_text(), [[("▶️ Обновить сейчас", "ask:update"), ("🔍 Проверить", "upd:check")],
-                              [("📄 Итог прошлого", "updlast"), ("🗓 Расписание", "sch")], [BACK]])
+                              [("📄 Итог прошлого", "updlast"), ("🗓 Расписание", "sch")],
+                              [("⬆️ Обновить самого бота", "self")], [BACK]])
 
 
 @route("upd:check", slow=True)

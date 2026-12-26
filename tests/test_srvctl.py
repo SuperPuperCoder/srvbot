@@ -1,5 +1,6 @@
 """srvctl целиком: настоящий скрипт во временной папке, подменены systemd, права и удаление вне этой папки."""
 import os
+import re
 import subprocess
 import sys
 
@@ -402,6 +403,55 @@ def test_backups_of_one_second_do_not_overwrite(box):
     assert "RESULT ok" in deploy(box, "main.py=v2")
     assert backups(box) == ["demo-20260101-000000.tar.gz", "demo-20260101-000001.tar.gz"]
     assert get(box.dir / "bk", "demo-20260101-000000.tar.gz") == "прежняя"
+
+
+def release_box(box, version="4.6", inside=None, broken=""):
+    """Папка вместо GitHub: srvctl скачивает из неё по-настоящему, а «установщик» только пишет, что запущен."""
+    import hashlib
+    import zipfile
+    rel = box.dir / "rel" / ("v" + version)
+    rel.mkdir(parents=True)
+    (box.dir / "app/src/srvbot").mkdir(parents=True)
+    put(box.dir / "app/src/srvbot", {"__init__.py": 'VERSION = "4.5"\n'})
+    put(rel, {"inst.sh": 'echo "установщик $1" > "$TOP/installed"\n'})
+    with zipfile.ZipFile(rel / "bot.zip", "w") as z:
+        z.writestr("src/srvbot/__init__.py", f'VERSION = "{inside or version}"\n')
+    put(rel, {"SHA256SUMS": "".join(f"{hashlib.sha256((rel / n).read_bytes()).hexdigest()}  {n}\n" for n in ("bot.zip", "inst.sh"))})
+    if broken:
+        with open(rel / broken, "ab") as f:
+            f.write(b"#")
+    text = get(box.dir, "s.sh")
+    for name, value in (("RELEASES", (box.dir / "rel").as_uri()), ("APP", "$TOP/app"), ("SELF_DIR", "$TOP/self"), ("SELF_LOG", "$TOP/self.log")):
+        text, n = re.subn(rf"(?m)^{name}=.*$", lambda _: f'{name}="{value}"', text)
+        assert n == 1, name
+    text = text.replace("\ncmd=${1:-}\n", '\nsystemctl() { [ -f "$TOP/busy" ]; }\ncmd=${1:-}\n', 1)
+    put(box.dir, {"s.sh": text})
+
+
+def test_selfupdate(box):
+    release_box(box)
+    out = box("s selfupdate 4.6")
+    assert "запущено" in out and get(box.dir, "installed") == "установщик update\n", out
+    args = get(box.dir, "args")
+    assert "--unit=srvbot-selfupdate" in args and "--wait" not in args   # своя служба: переживёт перезапуск бота
+
+
+@pytest.mark.parametrize("kw, ver, why", [({"broken": "inst.sh"}, "4.6", "inst.sh не совпала"), ({"broken": "bot.zip"}, "4.6", "bot.zip не совпала"),
+                                          ({"inside": "4.4"}, "4.6", "другая версия"), ({}, "4.7", "не скачался"), ({"version": "4.4"}, "4.4", "не новее"),
+                                          ({"version": "4.5"}, "4.5", "не новее"), ({}, "../4.6", "недопустимая"), ({}, "4.6;id", "недопустимая")])
+def test_selfupdate_refuses(box, kw, ver, why):
+    release_box(box, **kw)
+    out = box(f"s selfupdate '{ver}'; echo code=$?")
+    assert why in out and "code=0" not in out and not (box.dir / "installed").exists(), out
+
+
+def test_selfupdate_needs_admin_and_runs_once(box):
+    release_box(box)
+    put(box.dir, {"busy": ""})
+    assert "уже идёт" in box("s selfupdate 4.6")
+    (box.dir / "busy").unlink()
+    put(box.dir, {"policy": "ALLOW_ADMIN=0\n"})
+    assert "запрещено политикой" in box("s selfupdate 4.6") and not (box.dir / "installed").exists()
 
 
 def test_two_deploys_at_once_are_refused(box):

@@ -44,7 +44,12 @@ AUDIT = Cache(_audit, 900)
 
 
 def refresher():
+    from . import release
     while True:
+        try:
+            release.tick()
+        except Exception:  # noqa: BLE001
+            log.exception("release")
         for c in (APT, AUDIT):
             if time.time() - c.ts > c.ttl:
                 try:

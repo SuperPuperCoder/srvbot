@@ -144,6 +144,7 @@ STATE_DIR = env_str("STATE_DIRECTORY", "/var/lib/srvbot")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 UPD_SUMMARY = "/var/lib/vps-autoupdate/last-run.txt"
 REBOOT_FLAG = "/var/run/reboot-required"
+REPO = "SuperPuperCoder/srvbot"   # откуда обновляется сам бот. Для своей копии поменяй и здесь, и в srvctl
 SRVCTL = ["sudo", "-n", "/usr/local/sbin/srvctl"]
 MCP_CMD = [*SRVCTL, "mcp"]   # srvctl запускает его от srvbot-mcp, без root: см. mcp.py
 HOST = socket.gethostname()

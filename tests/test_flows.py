@@ -6,7 +6,7 @@ import pytest
 
 from conftest import ADMIN, PIN, User
 from srvbot import auth, config, router, state
-from srvbot.routes import deploy, terminal
+from srvbot.routes import deploy, services, terminal
 from srvbot.tg import rk
 
 
@@ -46,8 +46,8 @@ def test_stranger_gets_nothing(bot, calls):
 
 def test_dangerous_routes_require_pin():
     """Список менять осознанно: всё, что даёт root, обязано быть под PIN."""
-    must = {"files", "fd", "ff", "fv", "fg", "fe", "fr", "fu", "fgo", "term", "tq", "ask:kill", "ask:svca", "da", "dock:prune",
-            "dpu", "dpr", "fw:allow", "fw:deny", "fw:only", "fw:ban", "fw:del", "fwd", "ai:ok"}
+    must = {"files", "fd", "ff", "fv", "fg", "fe", "fr", "fu", "fgo", "term", "tq", "ask:kill", "ask:svca", "da", "dl", "dock:prune",
+            "self:go", "dpu", "dpr", "fw:allow", "fw:deny", "fw:only", "fw:ban", "fw:del", "fwd", "ai:ok"}
     assert {k for k, r in router.ROUTES.items() if r.pin} == must
     assert {k for k, a in router.ACTIONS.items() if not a.pin} == {"svc", "clean", "update", "reboot"}
     assert {k for k, i in router.INPUTS.items() if not i.pin} == {"tool"}
@@ -362,6 +362,63 @@ def test_panel_warning_comes_from_srvctl(user, calls, monkeypatch):
     assert "всему интернету" in user.press("fw")
 
 
+def show(**units):
+    """Ответ systemctl show: имя → (настоящее имя, состояние)."""
+    return 0, "\n\n".join(f"Id={i}.service\nNames={i}.service {n}.service\nLoadState={'loaded' if a else 'not-found'}\nActiveState={a or 'inactive'}"
+                          for n, (i, a) in units.items())
+
+
+def test_service_under_second_name(user, calls, monkeypatch):
+    """sshd — второе имя ssh: раньше служба молча пропадала с экрана и из мониторинга."""
+    monkeypatch.setattr(services, "MANAGED", ["sshd", "nginx", "opechatka"])
+    calls.reply["systemctl"] = show(sshd=("ssh", "active"), nginx=("nginx", "failed"), opechatka=("opechatka", ""))
+    text = user.press("sv")
+    assert "🟢 sshd" in user.bot.buttons and "🔴 nginx" in user.bot.buttons
+    assert "Не найдены" in text and "opechatka" in text
+    calls.reply["systemctl"] = show(sshd=("ssh", "active"))
+    calls.reply["journalctl"] = (0, "строка журнала")
+    assert "строка журнала" in user.press("lg:" + rk("sshd"))
+    assert [c for c in calls if c[0] == "journalctl"][-1][2] == "ssh.service"
+
+
+def test_foreign_logs_need_pin(user, calls, monkeypatch):
+    monkeypatch.setattr(services, "MANAGED", ["nginx"])
+    calls.reply["journalctl"] = calls.reply["dlogs"] = (0, "пароль в логе")
+    assert "пароль в логе" in user.press("lg:" + rk("nginx")) and "пароль в логе" in user.press("lg:" + rk("ssh"))
+    for button in ("lg:" + rk("mysql"), "dl:" + rk("db")):
+        auth.sess(ADMIN)["until"] = 0
+        user.bot.sent.clear()
+        assert "PIN" in user.press(button)
+        assert "пароль в логе" in user.say(PIN)
+
+
+def test_many_containers(user, calls):
+    calls.reply["dps"] = (0, "\n".join(f"id{n}\tc{n}\timg\trunning\tUp" for n in range(130)))
+    assert "Контейнеров: 130" in user.press("dock") and "1/7" in user.bot.buttons
+    seen = set()
+    for page in range(7):
+        user.press(f"dock:p:{page}")
+        seen |= {b for b in user.bot.buttons if b.startswith("🟢")}
+    assert len(seen) == 130
+    user.press("dock:p:99")
+    assert "7/7" in user.bot.buttons
+
+
+def test_media_gets_an_answer(user):
+    for kind in ("photo", "video", "voice", "sticker"):
+        user.bot.sent.clear()
+        assert "Файл" in user.send_media(kind)
+
+
+@pytest.mark.parametrize("cmd, hint", [("nohup ./a.sh", True), ("sleep 9 &", True), ("a && b", False), ("ls > x 2>&1", False), ("a & wait", False)])
+def test_background_hint(user, calls, cmd, hint):
+    user.unlock()
+    terminal.sess(ADMIN)["busy"] = False
+    user.bot.sent.clear()
+    user.say("/sh " + cmd)
+    assert any("systemd-run" in t for t, _ in user.bot.sent) is hint
+
+
 def test_schedule_keeps_real_time(user, calls):
     calls.reply["systemctl"] = (0, "TimersCalendar={ OnCalendar=*-*-* 03:15:00 ; next }\nActiveState=active")
     user.press("sch:m:weekly")
@@ -394,7 +451,8 @@ def test_slow_actions_do_not_block_buttons(user, calls, monkeypatch):
     for fn in later:
         fn()
     assert ("aptcheck",) in calls and ("clean", "apt") in calls and not router._running
-    assert {k for k, r in router.ROUTES.items() if r.slow} == {"maint", "dock:stats", "dock:df", "dc", "dl", "sec:fresh", "upd:check"}
+    assert {k for k, r in router.ROUTES.items() if r.slow} == {"maint", "dock:stats", "dock:df", "dc", "dl", "sec:fresh", "upd:check",
+                                                               "self", "self:go"}
 
 
 def test_error_in_slow_action_is_shown(user, calls, monkeypatch):

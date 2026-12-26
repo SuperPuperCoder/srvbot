@@ -146,7 +146,8 @@ def calls(monkeypatch):
         return rc, out.encode(), ""
     for name, fn in (("srvctl", srvctl), ("run", run), ("run_raw", run_raw)):
         patch_everywhere(monkeypatch, name, fn)
-    from srvbot.services import caches, systemd
+    from srvbot.services import caches, release, systemd
+    monkeypatch.setattr(release, "latest", lambda: "0.1")   # тесты в сеть не ходят
     monkeypatch.setattr(caches.APT, "val", None)
     monkeypatch.setattr(caches.AUDIT, "val", None)
     for fn in (systemd.units_show, systemd.list_services, systemd.timer_info):
@@ -183,6 +184,10 @@ class User:
         self.bot.files["f"] = data
         doc = pytypes.SimpleNamespace(file_name=name, file_size=len(data) if size is None else size, file_id="f")
         self._deliver(self._msg(document=doc, text=None, content_type="document"))
+        return self.bot.last
+
+    def send_media(self, kind):
+        self._deliver(self._msg(text=None, content_type=kind))
         return self.bot.last
 
     @staticmethod

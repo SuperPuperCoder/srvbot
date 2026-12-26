@@ -12,6 +12,10 @@ BOTS_D=/etc/srvbot/bots.d        # реестр ботов (один файл н
 UPDATE_LOG=/var/log/vps-autoupdate.log
 POLICY=/etc/srvbot/policy
 EXEC_TIMEOUT=120
+RELEASES=https://github.com/SuperPuperCoder/srvbot/releases/download   # откуда selfupdate берёт srvbot
+APP=/opt/srvbot
+SELF_DIR=/var/lib/srvbot-selfupdate
+SELF_LOG=/var/log/srvbot-selfupdate.log
 # ===================================================================
 
 # Выбор пользователя из config.env (bash inst.sh services). Файл только разбирается, каждое значение проверяется.
@@ -406,6 +410,53 @@ case "$cmd" in
 
   update)  systemctl start --no-block vps-autoupdate.service && echo "запущено" ;;
   aptcheck) apt-get update -qq -o APT::Update::Error-Mode=any 2>&1 | tail -n 3 ;;
+  selfupdate|_selfupdate)   # адрес зашит выше: бот выбирает только номер, и только новее установленного
+    admin_allowed
+    ver=${1:-}; [[ $ver =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$ ]] || { echo "недопустимая версия"; exit 2; }
+    if [ "$cmd" = selfupdate ]; then outside /usr/local/sbin/srvctl _selfupdate "$ver"; exit $?; fi
+    cur=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$APP/src/srvbot/__init__.py" 2>/dev/null)
+    [ "$cur" != "$ver" ] && [ "$(printf '%s\n' "$cur" "$ver" | sort -V | tail -n 1)" = "$ver" ] \
+      || { echo "версия $ver не новее установленной ($cur)"; exit 2; }
+    systemctl is-active -q srvbot-selfupdate && { echo "обновление уже идёт"; exit 1; }
+    logger -t srvbot-admin -- "selfupdate $cur → $ver"
+    rm -rf "$SELF_DIR"; (umask 077; mkdir "$SELF_DIR") || exit 1
+    python3 - "$RELEASES/v$ver" "$SELF_DIR" "$ver" <<'PY' || { rm -rf "$SELF_DIR"; exit 1; }
+import hashlib, os, re, sys, urllib.request, zipfile
+base, folder, ver = sys.argv[1:]
+data = {}
+for name in ("SHA256SUMS", "inst.sh", "bot.zip"):
+    try:
+        with urllib.request.urlopen(f"{base}/{name}", timeout=60) as r:
+            data[name] = r.read(20 * 1024 * 1024)
+    except OSError as e:
+        print(f"не скачался {name}: {getattr(e, 'reason', e)}")
+        sys.exit(1)
+sums = {}
+for line in data["SHA256SUMS"].decode("ascii", "replace").splitlines():
+    digest, _, name = line.partition(" ")
+    sums[name.strip(" *")] = digest
+for name in ("inst.sh", "bot.zip"):
+    if sums.get(name) != hashlib.sha256(data[name]).hexdigest():
+        print(f"контрольная сумма {name} не совпала — не ставлю")
+        sys.exit(1)
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(data[name])
+try:
+    with zipfile.ZipFile(os.path.join(folder, "bot.zip")) as z:
+        inside = re.search(r'^VERSION = "(.*)"', z.read("src/srvbot/__init__.py").decode(), re.M)
+except (zipfile.BadZipFile, KeyError, UnicodeDecodeError):
+    inside = None
+if not inside or inside[1] != ver:
+    print("в архиве другая версия — не ставлю")
+    sys.exit(1)
+PY
+    : > "$SELF_LOG"; chmod 600 "$SELF_LOG"
+    # отдельная служба: установщик перезапускает srvbot и не должен завершиться вместе с ним
+    systemd-run --quiet --collect --unit=srvbot-selfupdate -E HOME=/root -p StandardOutput="append:$SELF_LOG" \
+      -p StandardError="append:$SELF_LOG" -p RuntimeMaxSec=1200 /bin/bash "$SELF_DIR/inst.sh" update || { echo "установщик не запустился"; exit 1; }
+    echo "запущено"
+    ;;
+  selfupdlog) tail -n 60 "$SELF_LOG" 2>/dev/null || echo "лога ещё нет" ;;
   updlog)
     [ -f "$UPDATE_LOG" ] || { echo "лога ещё нет"; exit 0; }
     tac "$UPDATE_LOG" | awk '{print} /=+ старт =+/{exit}' | tac | tail -n 80
@@ -784,7 +835,7 @@ PY
     ;;
 
   *)
-    echo "использование: srvctl {svc|svcany|kill|exec|schedule|update|aptcheck|updlog|reboot|f2b|unban|ufw|ports|conns|audit"
+    echo "использование: srvctl {svc|svcany|kill|exec|schedule|update|selfupdate|selfupdlog|aptcheck|updlog|reboot|f2b|unban|ufw|ports|conns|audit"
     echo "  ls|stat|head|get|put|rm|du | ufwlist|ufwadd|ufwdel|ufwban|ufwrestrict | dps|dstats|dinfo|dlogs|dact|dprune|ddf"
     echo "  cleaninfo|clean | deploy|backups|rollback | mcp}"
     exit 2

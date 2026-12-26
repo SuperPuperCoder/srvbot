@@ -33,24 +33,26 @@ def ttl_cache(seconds):
 
 @ttl_cache(3)
 def units_show(units):
+    """→ {имя, как его спросили: свойства}. Имя бывает вторым: sshd — это ssh, и Id systemd вернёт уже настоящий."""
     if not units:
         return {}
-    _, out = run(["systemctl", "show", "-p", "Id", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+    _, out = run(["systemctl", "show", "-p", "Id", "-p", "Names", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
                   "-p", "NRestarts", *units])
-    res, cur = {}, {}
+    known, cur = {}, {}
     for line in out.splitlines() + [""]:
         if not line.strip():
-            if cur.get("Id"):
-                res[cur["Id"].removesuffix(".service")] = cur
+            for name in [cur.get("Id", ""), *cur.get("Names", "").split()]:
+                known[name] = cur
             cur = {}
         elif "=" in line:
             k, v = line.split("=", 1)
             cur[k] = v
-    return res
+    found = {u: known.get(u + ".service") or known.get(u) for u in units}
+    return {u: i for u, i in found.items() if i}
 
 
 def unit_detail(u):
-    _, out = run(["systemctl", "show", u, "-p", "Description", "-p", "LoadState", "-p", "ActiveState",
+    _, out = run(["systemctl", "show", u, "-p", "Id", "-p", "Description", "-p", "LoadState", "-p", "ActiveState",
                   "-p", "SubState", "-p", "MainPID", "-p", "MemoryCurrent", "-p", "CPUUsageNSec",
                   "-p", "ActiveEnterTimestamp", "-p", "NRestarts", "-p", "UnitFileState", "-p", "User"])
     return dict(x.split("=", 1) for x in out.splitlines() if "=" in x)

@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import psutil
 import pytest
 
-from srvbot import tg
+from srvbot import app, tg
 from srvbot.services import metrics, monitor, ssh_log
 
 
@@ -122,6 +122,29 @@ def test_boot_check_does_not_lie(monkeypatch):
     monkeypatch.setattr(monitor, "units_show", lambda _: {})
     monitor.after_boot_check()
     assert "не удалось узнать" in sent[0]
+
+
+def test_unknown_service_is_reported_after_boot(monkeypatch):
+    sent, state = [], {"down": {}}
+    monkeypatch.setattr(monitor, "notify", sent.append)
+    monkeypatch.setattr(monitor, "save_state", lambda: None)
+    monkeypatch.setattr(monitor, "STATE", state)
+    monkeypatch.setattr(monitor, "MANAGED", ["app", "net"])
+    monkeypatch.setattr(monitor, "units_show", lambda _: {"app": {"LoadState": "loaded", "ActiveState": "active"}})
+    monitor.after_boot_check()
+    assert "net — служба не найдена" in sent[0] and state["down"] == {"app": False}
+
+
+def test_bot_restart_is_not_a_server_boot(monkeypatch):
+    sent, state = [], {}
+    monkeypatch.setattr("srvbot.tg.notify", lambda text, *_: sent.append(text))
+    monkeypatch.setattr("srvbot.state.STATE", state)
+    monkeypatch.setattr("srvbot.state.save_state", lambda: None)
+    monkeypatch.setattr(psutil, "boot_time", lambda: time.time() - 120)
+    for boot in ("a", "a", "b"):
+        monkeypatch.setattr("srvbot.state.boot_id", lambda b=boot: b)
+        app.startup("")
+    assert ["загрузился" in t for t in sent] == [True, False, True]
 
 
 def test_first_update_is_reported(monkeypatch, tmp_path):

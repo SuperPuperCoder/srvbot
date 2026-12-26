@@ -90,6 +90,13 @@ def on_document(m):
     receive_file(cid, path, data)
 
 
+@bot.message_handler(content_types=["photo", "video", "animation", "audio", "voice", "video_note", "sticker"])
+@guarded
+def on_media(m):
+    send(m.chat.id, "Фото, видео и голосовые я не разбираю: Telegram сжимает их и теряет имя файла. "
+                    "Чтобы загрузить на сервер, пришли через 📎 → «Файл».")
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 @guarded
 def on_text(m):

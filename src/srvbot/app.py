@@ -14,7 +14,7 @@ log = logging.getLogger("srvbot")
 COMMANDS = [("menu", "Панель управления"), ("status", "Состояние сервера"), ("ai", "Спросить ИИ"),
             ("ps", "Процессы (/ps имя — поиск)"), ("sh", "Выполнить команду (PIN)"),
             ("security", "Проверка безопасности"), ("report", "Отчёт сейчас"), ("unban", "Разбанить IP"),
-            ("exit", "Выйти из терминала и чата с ИИ"), ("lock", "Закрыть доступ (PIN)")]
+            ("update", "Обновить самого бота"), ("exit", "Выйти из терминала и чата с ИИ"), ("lock", "Закрыть доступ (PIN)")]
 
 
 class RedactFormatter(logging.Formatter):
@@ -36,16 +36,20 @@ def setup_logging():
 def startup(net_note):
     from . import VERSION
     from .routes.menu import main_kb
-    from .state import STATE, save_state
+    from .routes.selfupdate import started_note
+    from .state import STATE, boot_id, save_state
     from .text import fmt_td
     from .tg import notify
     up = time.time() - psutil.boot_time()
     asked = STATE.pop("reboot_requested", None)
-    if up < 600:
+    boot, seen = boot_id(), STATE.get("boot")
+    STATE["boot"] = boot
+    if up < 600 and boot != seen:   # второй раз за ту же загрузку — это перезапустился только бот
         text = "🟢 <b>Сервер загрузился</b>" + (" после перезагрузки из бота" if asked else "")
         text += f"\nАптайм: {fmt_td(up)}. Через полторы минуты проверю службы."
     else:
         text = f"🟢 srvbot {VERSION} запущен · аптайм сервера {fmt_td(up)}"
+    text += started_note()
     if net_note:
         text += f" · связь: {net_note}"
     save_state()

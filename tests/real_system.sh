@@ -72,6 +72,29 @@ want 1 "состояние: activating" srvctl svcany start t-loop
 want 0 "состояние: inactive" srvctl svcany stop t-good
 systemctl stop t-loop
 
+echo "== второе имя службы"
+unit t-real "/bin/sleep 600" "[Install]
+Alias=t-alias.service"
+systemctl enable -q t-real; systemctl start t-real
+is "$(systemctl show -p Id --value t-alias.service)" t-real.service
+want 0 "t-alias.service" systemctl show -p Names t-alias
+systemctl disable -q --now t-real
+
+echo "== обновление самого бота (вместо GitHub — папка, вместо установщика — запись в файл)"
+mkdir -p /srv/rel/v9.9 /opt/srvbot/src/srvbot; echo 'VERSION = "4.5"' > /opt/srvbot/src/srvbot/__init__.py
+echo 'echo "режим $1"; id -un; sleep 3; echo готово > /srv/rel/done' > /srv/rel/v9.9/inst.sh
+python3 -c 'import zipfile; zipfile.ZipFile("/srv/rel/v9.9/bot.zip", "w").writestr("src/srvbot/__init__.py", "VERSION = \"9.9\"\n")'
+(cd /srv/rel/v9.9 && sha256sum bot.zip inst.sh > SHA256SUMS)
+sed -i 's#^RELEASES=.*#RELEASES=file:///srv/rel#' /usr/local/sbin/srvctl
+want 0 "запущено" srvctl selfupdate 9.9
+is "$(systemctl is-active srvbot-selfupdate)" active
+want 1 "уже идёт" srvctl selfupdate 9.9
+sleep 5; is "$(cat /srv/rel/done)" готово; is "$(systemctl is-active srvbot-selfupdate)" inactive
+want 0 "режим update" srvctl selfupdlog
+echo x >> /srv/rel/v9.9/inst.sh
+want 1 "не совпала" srvctl selfupdate 9.9
+rm -r /opt/srvbot
+
 echo "== терминал"
 want 5 "__SRVBOT__ 5 /srv" bash -c 'printf "cd /srv; exit 5" | srvctl exec /root'
 want 0 "__SRVBOT__ 0 /root" bash -c 'printf "seq 200000" | srvctl exec /root'

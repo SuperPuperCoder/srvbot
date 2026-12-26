@@ -8,7 +8,7 @@ from datetime import datetime
 import psutil
 
 from ..config import DISK_ALERT, MANAGED, MEM_ALERT, UPD_SUMMARY, WATCH
-from ..state import SET, STATE, save_state
+from ..state import SET, STATE, boot_id, save_state
 from ..text import esc, to_int
 from ..tg import bot, kb, notify, resend_undelivered, rk, safe
 from .caches import APT, AUDIT, reboot_needed, update_summary
@@ -120,11 +120,14 @@ def after_boot_check():
     if not st:
         notify("⚠️ После загрузки не удалось узнать состояние служб: systemctl не ответил")
         return
+    st = {u: st.get(u, {"LoadState": "not-found"}) for u in MANAGED}
     for u, i in st.items():   # про эти службы сообщаем здесь, check_units не должен повторять
-        STATE["down"][u] = i.get("ActiveState") in ("failed", "inactive")
+        if i.get("LoadState") == "loaded":
+            STATE["down"][u] = i.get("ActiveState") in ("failed", "inactive")
     save_state()
-    down = [f"{ICON.get(i.get('ActiveState'), '⚪')} {u} — {i.get('ActiveState')}" for u, i in st.items()
-            if i.get("LoadState") == "loaded" and i.get("ActiveState") != "active"]
+    down = [f"{ICON.get(i.get('ActiveState'), '⚪')} {u} — "
+            + (i.get("ActiveState", "?") if i.get("LoadState") == "loaded" else "служба не найдена") for u, i in st.items()
+            if i.get("LoadState") != "loaded" or i.get("ActiveState") != "active"]
     notify("⚠️ <b>После загрузки не работают:</b>\n" + esc("\n".join(down)) if down
            else "✅ Все службы поднялись после загрузки")
 
@@ -136,7 +139,8 @@ def monitor():
     except Exception:  # noqa: BLE001
         log.exception("ssh backfill")
         cursor = None
-    boot_pending = time.time() - psutil.boot_time() < 600
+    # перезапуск самого бота — ещё не загрузка сервера
+    boot_pending = time.time() - psutil.boot_time() < 600 and STATE.get("boot_checked") != boot_id()
     started = time.time()
     while True:
         # сразу после загрузки службы ещё поднимаются: их проверит after_boot_check
@@ -152,6 +156,8 @@ def monitor():
             log.exception("ssh follow")
         if boot_pending and time.time() - started > 90:
             boot_pending = False
+            STATE["boot_checked"] = boot_id()
+            save_state()
             safe(after_boot_check)
         time.sleep(20)
 

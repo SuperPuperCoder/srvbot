@@ -41,6 +41,8 @@ readonly BACKUPS=/var/backups/srvbot           # прошлые версии srv
 readonly KEEP_BACKUPS=3
 readonly SRVCTL=/usr/local/sbin/srvctl
 readonly MCP_USER=srvbot-mcp                  # от его имени ИИ смотрит сервер: без sudo и без секретов бота
+readonly SSH_CONF=/etc/ssh/sshd_config.d/00-srvkit-hardening.conf
+readonly WEB_CONF=(/etc/nginx /etc/apache2 /etc/caddy)
 readonly MCP_BIN=/usr/local/bin/srvbot-mcp
 readonly MCP_CONF=$CONF_DIR/mcp.env
 readonly MCP_SUDO=/etc/sudoers.d/srvbot-mcp
@@ -49,7 +51,7 @@ readonly UNIT_DIR=/etc/systemd/system
 readonly GAI_CONF=/etc/gai.conf
 readonly GAI_LINE='precedence ::ffff:0:0/96  100'   # IPv4-адреса — с наивысшим приоритетом
 readonly GAI_MARK='# srvkit: предпочитать IPv4'
-readonly PY_REQS=("pyTelegramBotAPI==4.37.0" "psutil")
+readonly PY_REQS=("pyTelegramBotAPI==4.37.0" "psutil==7.2.2")
 readonly PY_AI=("anthropic==2.25.0")           # нужна только разделу «ИИ»: без неё бот работает
 readonly AI_MODEL_DEFAULT=claude-sonnet-5-5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +75,7 @@ die()  { printf '\033[1;31m✖ %s\033[0m\n' "$*" >&2; exit 1; }
 ask_yes() { local a; read -rp "$1 [Y/n] " a; [[ ${a:-y} =~ ^[YyДд]$ ]]; }
 
 # ---------------------------------------------------------------- общие помощники
+BAD=()         # службы, которые не заработали: заполняет wait_active
 CHANGED=()     # файлы, которые реально изменились за этот запуск
 NEW_TIMER=0    # 1 — таймер автообновления создан в этот запуск
 WORK=""        # временная папка с распакованным bot.zip
@@ -107,15 +110,25 @@ put_file() {
   fi
 }
 
-# Служба считается рабочей, если active и не упала ещё 3 секунды
+# Службы работают, если все active и за 10 секунд ни одна не перезапустилась: та, что падает по кругу, между
+# падениями тоже active. Не поднявшимся даём вторую попытку. BAD — те, что так и не заработали
 wait_active() {
-  local u=$1 i
-  for ((i = 0; i < ${2:-20}; i++)); do
-    if systemctl is-active -q "$u"; then sleep 3; systemctl is-active -q "$u" && return 0; fi
-    sleep 1
+  local u i try before
+  BAD=("$@")
+  for try in первая вторая; do
+    for ((i = 0; i < 15; i++)); do systemctl is-active -q "${BAD[@]}" && break; sleep 1; done
+    set -- "${BAD[@]}"; BAD=()
+    before=$(restarts "$@"); sleep 10
+    for u; do
+      # is-active с несколькими именами доволен и одной живой службой, поэтому решает эта проверка
+      systemctl is-active -q "$u" && grep -qxF "$(restarts "$u")" <<< "$before" || BAD+=("$u")
+    done
+    [ ${#BAD[@]} -gt 0 ] || return 0
+    [ "$try" = вторая ] || echo "   ещё не заработали: ${BAD[*]}, жду"
   done
   return 1
 }
+restarts() { local u; for u; do echo "$u $(systemctl show -p NRestarts --value "$u")"; done; }
 
 show_journal() { journalctl -u "$1" -n "${2:-15}" --no-pager -o cat 2>/dev/null | sed 's/^/    /'; }
 
@@ -699,17 +712,27 @@ step_bots() {
   [ "$n" -gt 0 ] || warn "в $BOTS_D нет ботов — добавь: bash inst.sh add"
 }
 
-step_secrets() {
+# Есть ли папка в настройках веб-сервера. Права 700 закрыли бы ему доступ к файлам сайта
+web_serves() { grep -rqsP -- "\Q$1\E(?![\w.-])" "${WEB_CONF[@]}"; }
+
+step_secrets() {   # $1 — чью папку закрыть: id нового бота или all. При обновлении права папок не трогаем: их мог поменять ты
   local id f n=0
   for id in $(bot_ids); do
     bot_load "$id" || continue
-    [ -d "$B_DIR" ] && chmod 700 "$B_DIR"
+    if [ -d "$B_DIR" ] && [[ ${1:-} == all || ${1:-} == "$id" ]]; then
+      if web_serves "$B_DIR"; then
+        chmod o-w "$B_DIR"
+        warn "$B_DIR: отсюда раздаёт файлы веб-сервер, поэтому папку не закрываю. Проверь, что он не отдаёт код и базы"
+      else
+        chmod 700 "$B_DIR"; ok "$B_DIR: права 700, другим пользователям сервера папка закрыта"
+      fi
+    fi
     for f in $B_SECRETS; do
       [[ $f != *..* && $f != /* ]] || continue
       [ -e "$B_DIR/$f" ] && [ ! -L "$B_DIR/$f" ] && chmod 600 "$B_DIR/$f" && n=$((n + 1))
     done
   done
-  ok "секреты ботов: $n файл(ов) с правами 600, папки ботов 700"
+  ok "секреты ботов: $n файл(ов) с правами 600"
 }
 
 # Весь сервер предпочитает IPv4. Если у сервера есть IPv6, но маршрут по нему до части
@@ -734,7 +757,7 @@ gai_remove_rule() {
 }
 
 step_ssh() {
-  local f=/etc/ssh/sshd_config.d/00-srvkit-hardening.conf
+  local f=$SSH_CONF
   server_setup && [ -d /etc/ssh/sshd_config.d ] || return 0
   put_file "$f" 644 <<'EOF'
 X11Forwarding no
@@ -767,12 +790,12 @@ step_start() {
 
   step "Проверка"
   local fail=0
-  for u in "${restart_bots[@]}"; do
-    if wait_active "$u" 15; then ok "$u работает"
-    else warn "$u НЕ работает:"; show_journal "$u"; fi
+  wait_active "${restart_bots[@]}" srvbot || true
+  for u in "${restart_bots[@]}" srvbot; do
+    if [[ " ${BAD[*]} " != *" $u "* ]]; then ok "$u работает"; continue; fi
+    warn "$u НЕ работает:"; show_journal "$u"
+    [ "$u" != srvbot ] || fail=1
   done
-  if wait_active srvbot 20; then ok "srvbot работает"
-  else warn "srvbot НЕ работает:"; show_journal srvbot; fail=1; fi
   return $fail
 }
 
@@ -790,7 +813,7 @@ mode_install() {
   step_srvbot
   step_autoupdate
   step_bots install
-  step_secrets
+  step_secrets all
   step_ssh
   step_prefer_ipv4
   step_start || die "srvbot не запустился — смотри лог выше"
@@ -839,7 +862,7 @@ restore_from() {
   write_unit
   systemctl daemon-reload
   systemctl restart srvbot
-  if wait_active srvbot 20; then ok "откат выполнен: работает версия $(payload_version "$(code_dir)")"
+  if wait_active srvbot; then ok "откат выполнен: работает версия $(payload_version "$(code_dir)")"
   else warn "srvbot не работает и после отката:"; show_journal srvbot; exit 1; fi
 }
 
@@ -959,7 +982,7 @@ EOF
   if [ -n "$BOT_USER" ]; then   # после остановки ручного запуска: он ещё мог создавать файлы от root
     sleep 1; chown -RhP "$BOT_USER:" "$dir"; ok "папка $dir принадлежит $BOT_USER"
   fi
-  step_secrets
+  step_secrets "$id"
   CHANGED+=(registry)   # srvbot перечитает реестр при перезапуске
   step_start || exit 1
   ok "Бот $title подключён: автозапуск, кнопки в боте, деплой и автообновление библиотек."
@@ -1003,7 +1026,7 @@ mode_pin() {
 
 # Какие службы сервера показывать в боте как свои (кнопки без PIN и уведомления о падении)
 ask_services() {
-  local cur panel found u list=()
+  local cur panel found u real list=()
   cur=$(get_conf MANAGED_UNITS "") panel=$(get_conf PANEL_PORT "")
   found=$(find "$UNIT_DIR" -maxdepth 1 -type f -name '*.service' ! -name 'srvbot.service' ! -name 'vps-autoupdate.service' \
           -printf '%f\n' 2>/dev/null | sed 's/\.service$//' | sort | paste -sd ' ' -)
@@ -1016,7 +1039,9 @@ ask_services() {
     u=${u%.service}
     [[ $u =~ ^[A-Za-z0-9_.@-]{1,64}$ && $u != srvbot ]] || { warn "$u: недопустимое имя, пропускаю"; continue; }
     systemctl cat "$u.service" >/dev/null 2>&1 || warn "$u: такой службы пока нет, но я её запомню"
-    list+=("$u")
+    real=$(systemctl show -p Id --value "$u.service" 2>/dev/null || true); real=${real%.service}
+    if [[ $real =~ ^[A-Za-z0-9_.@-]{1,64}$ && $real != "$u" && $real != srvbot ]]; then ok "$u — это $real"; u=$real; fi
+    [[ " ${list[*]:-} " == *" $u "* ]] || list+=("$u")
   done
   set_conf MANAGED_UNITS "${list[*]:-}"
   read -rp "Порт веб-панели, если она есть (Enter — ${panel:-нет}, «-» — нет): " REPLY
@@ -1032,7 +1057,7 @@ mode_services() {
   installed || die "srvbot не установлен"
   [ -t 0 ] || die "нужен интерактивный терминал"
   ask_services
-  systemctl restart srvbot && wait_active srvbot 20 && ok "srvbot перезапущен"
+  systemctl restart srvbot && wait_active srvbot && ok "srvbot перезапущен"
 }
 
 # Адрес API, ключ и модель для раздела «ИИ». Ключ хранится только в config.env (600).
@@ -1056,7 +1081,7 @@ mode_ai() {
   set_conf AI_BASE_URL "$url"; set_conf AI_API_KEY "$key"; set_conf AI_MODEL "$model"
   unset key
   install_ai_lib
-  systemctl restart srvbot && wait_active srvbot 20 && ok "ИИ подключён: $model. Проверь в боте: /ai привет"
+  systemctl restart srvbot && wait_active srvbot && ok "ИИ подключён: $model. Проверь в боте: /ai привет"
 }
 
 # Пользователь, запускалка и право бота запускать её (и только её) от имени этого пользователя
@@ -1136,7 +1161,7 @@ EOF
 mode_reconfigure() {
   installed || die "srvbot не установлен"
   step_config new
-  systemctl restart srvbot && wait_active srvbot 20 && ok "srvbot перезапущен с новыми настройками"
+  systemctl restart srvbot && wait_active srvbot && ok "srvbot перезапущен с новыми настройками"
 }
 
 mode_uninstall() {
@@ -1146,12 +1171,16 @@ mode_uninstall() {
   rm -rf "$UNIT_DIR/vps-autoupdate.timer.d"
   rm -f /etc/sudoers.d/srvbot "$SRVCTL" "$AUTOUPD"
   remove_mcp_user
-  rm -rf "$APP" /var/lib/srvbot
+  rm -rf "$APP" /var/lib/srvbot /var/lib/srvbot-selfupdate
   gai_remove_rule
   userdel srvbot 2>/dev/null || true
   systemctl daemon-reload
   ok "srvbot удалён. Оставлены: службы ботов, $CONF_DIR (настройки и реестр), $BACKUPS."
   echo "   Удалить и их: rm -r $CONF_DIR $BACKUPS"
+  server_setup || return 0
+  echo "   Настройки сервера тоже остались, они полезны и без бота:"
+  echo "   • ежедневные патчи безопасности. Выключить: dpkg-reconfigure unattended-upgrades"
+  [ ! -f "$SSH_CONF" ] || echo "   • SSH: MaxAuthTries 3, без X11. Убрать: rm $SSH_CONF && systemctl reload ssh"
 }
 
 usage() { sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^#  \{0,1\}//'; }

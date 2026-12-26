@@ -28,6 +28,8 @@ DANGER = re.compile(
     r"|\bsystemctl\s+(stop|disable|mask)\s[^;&|\n]*\b(ssh|sshd|srvbot)\b"
     r"|\bch(mod|own)\s[^;&|\n]*(?<=\s)(-[a-z]*r|--recursive\b)"
     r"|\bdocker\s+(system|volume|image|container)\s+prune|\bdocker\s+volume\s+rm|\bdrop\s+(database|table)\b", re.I)
+# Команда идёт отдельной службой: когда она заканчивается, systemd закрывает и всё, что она оставила в фоне
+BACKGROUND = re.compile(r"\b(nohup|disown|setsid)\b|(?<![&>|])&\s*$")
 INTERACTIVE = {"nano", "vim", "vi", "htop", "less", "more", "watch", "man", "mc", "ssh", "top", "screen", "tmux", "su"}
 
 
@@ -89,6 +91,9 @@ def run_cmd(cid, uid, cmd, confirmed=False):
         return
     s["busy"] = True
     try:
+        if BACKGROUND.search(cmd):
+            send(cid, "ℹ️ Фоновые программы закроются вместе с командой, <code>nohup</code> и <code>&amp;</code> не помогут. "
+                      "Чтобы программа осталась работать: <code>systemd-run --collect программа</code>")
         m = send(cid, f"<code>{esc(s['cwd'])}# {esc(cmd[:300])}</code>\n⏳ выполняется…")
         threading.Thread(target=_exec_worker, args=(m, uid, cmd), daemon=True).start()
     except Exception:

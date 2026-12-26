@@ -11,7 +11,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dynamic = ["version"]
 # версии держим одинаковыми с PY_REQS и PY_AI в inst.sh (это проверяет tests/test_project.py)
-dependencies = ["pyTelegramBotAPI==4.37.0", "psutil"]
+dependencies = ["pyTelegramBotAPI==4.37.0", "psutil==7.2.2"]
 
 [project.optional-dependencies]
 ai = ["anthropic==2.25.0"]

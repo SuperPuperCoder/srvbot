@@ -21,7 +21,7 @@ def schedule_screen(msg):
             + (f" в {t}\nСледующий запуск: {esc(nxt)}" if mode != "off" else "") +
             f"\n\n<b>Ежедневный отчёт</b>: {('в ' + rt) if SET['report_on'] else 'выключен'}"
             f"\n\n<b>Уведомления</b>\n🔑 входы по SSH — {onoff(SET['n_ssh'])}\n"
-            f"📈 диск / память / нагрузка — {onoff(SET['n_res'])}\n🤖 падения служб — {onoff(SET['n_svc'])}")
+            f"📈 диск / память / нагрузка — {onoff(SET['n_res'])}\n🤖 падения служб — {onoff(SET['n_svc'])}\n⬆️ новые версии бота — {onoff(SET['n_ver'])}")
     rows = [[(mark(mode == "daily") + "Каждый день", "sch:m:daily"), (mark(mode == "weekly") + "Раз в неделю", "sch:m:weekly"),
              (mark(mode == "off") + "Выкл", "sch:m:off")],
             [(mark(t == x) + x, f"sch:t:{x}") for x in ("02:00", "04:30", "06:00")],
@@ -29,6 +29,7 @@ def schedule_screen(msg):
             + [(mark(not SET["report_on"]) + "без отчёта", "sch:r:off")],
             [(f"🔑 SSH: {onoff(SET['n_ssh'])}", "sch:n:n_ssh"), (f"📈 Ресурсы: {onoff(SET['n_res'])}", "sch:n:n_res"),
              (f"🤖 Службы: {onoff(SET['n_svc'])}", "sch:n:n_svc")],
+            [(f"⬆️ Новые версии бота: {onoff(SET['n_ver'])}", "sch:n:n_ver")],
             [BACK]]
     show(msg, text, kb(rows))
 
@@ -83,7 +84,7 @@ def report_at(ctx, at):
     schedule_screen(ctx.msg)
 
 
-@route("sch:n", choice("n_ssh", "n_res", "n_svc"))
+@route("sch:n", choice("n_ssh", "n_res", "n_svc", "n_ver"))
 def toggle_notify(ctx, key):
     SET[key] = not SET[key]
     save_state()
