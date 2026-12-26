@@ -41,21 +41,47 @@ COPY_SUFFIX = re.compile(r"(~|\.(bak|old|orig|save|copy|tmp|swp|mcp-bak|\d+)([-_
 SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials")
 # Начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
 SECRET_KEY = (r"((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization"
-              r"|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|пароль)[\w-]{0,64}")
+              r"|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|(?<![^\W_])creds|пароль)[\w-]{0,64}")
 SHORT_KEY = r"(?<![^\W_])(?:pin|psw)(?:_(?:code|hash))?"
 # Готовую метку берём без соседних скобок и запятых: повторный проход не должен ничего менять
 VALUE = r"""(\[скрыто\](?=[\s,}\]]|\Z)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""
+# max_tokens: 4096 и password_min_length: 8 — ограничения, а не секреты
+LIMIT_NAME = re.compile(r"(?:^|[_-])(?:max|min|num|total|MAX|MIN|NUM|TOTAL)(?=[_-]|[A-Z][a-z])"
+                        r"|(?i:(?:length|len|size|count|limit|ttl|timeout|expiry|expires?(?:_in)?|lifetime|rounds|attempts|days|hours"
+                        r"|minutes|seconds|enabled|required))$")
+LIMIT_VALUE = re.compile(r"(?i)[\"']?(?:\d{1,9}|true|false)[\"']?[,;})\]]*")
+
+
+def _hide_value(m):
+    if LIMIT_VALUE.fullmatch(m[2]):
+        start = re.search(r"[\w-]*\Z", m.string[max(0, m.start() - 40):m.start()])[0]
+        if LIMIT_NAME.search(start + re.match(r"[\w-]*", m[1])[0]):
+            return m[0]
+    return m[1] + "[скрыто]"
+
+
+def _hide_lines(m):   # переводы строк оставляем: номера строк в файле не должны съехать
+    return m[1] + "[скрыто]" + "\n" * m[2].count("\n")
+
+
 SECRET_TEXT = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
     (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
-    # список целиком, даже многострочный. Переводы строк оставляем: номера строк в файле не должны съехать
+    # текст в тройных кавычках и список — целиком, даже многострочные
+    (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*[=:][ \t]*)[rbfu]{0,2}(\"{3}(?:[^"]|"(?!"")){0,20000}(?:\"{3})?|'{3}(?:[^']|'(?!'')){0,20000}(?:'{3})?)"""),
+     _hide_lines),
     (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*[=:][ \t]*)\[(?![ \t]*\])"""
                 r"""((?:"(?:[^"\\]|\\.){0,2000}"?|'(?:[^'\\]|\\.){0,2000}'?|\[[^\]]{0,2000}\]?|[^\]\["']{1,2000}){0,5000}\]?)"""),
-     lambda m: m[1] + "[скрыто]" + "\n" * m[2].count("\n")),
+     _hide_lines),
+    # Kubernetes, Terraform, ECS: имя и значение — соседние поля, в любом порядке
+    (re.compile(r"""(?i)(\bname["']?[ \t]*[:=][ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY
+                + r""")["']?[\s,;]{1,200}["']?value["']?[ \t]*[:=][ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z))""" + VALUE), r"\1[скрыто]"),
+    (re.compile(r"""(?i)(\bvalue["']?[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"']{1,2000})"""
+                r"""(?=[\s,;]{1,200}["']?name["']?[ \t]*[:=][ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + "))"), r"\1[скрыто]"),
     # «|» и «>» в конце строки — не значение, а знак YAML: само значение ниже, его скрывает _hide_blocks
-    (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*(?:[=:]|,(?=[ \t]*["']))[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z)|\[[ \t]*\](?:[\s,}]|\Z))"""
-                r"(?:(?:bearer|basic)[ \t]+)?" + VALUE), r"\1[скрыто]"),
+    (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*(?:[=:]|,(?=[ \t]*["'])(?![ \t]*["'][\w-]{1,64}["'][ \t]*:))[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z)|\[[ \t]*\](?:[\s,}]|\Z))"""
+                r"(?:(?:bearer|basic)[ \t]+)?" + VALUE), _hide_value),
     # короткие имена — только отдельным словом или после «_»: PINNED, SPIN и ping ни при чём
     (re.compile(r"(?i)(" + SHORT_KEY + r"""["']?[ \t]*[=:](?!=)[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z))""" + VALUE), r"\1[скрыто]"),
     (re.compile(r"(?i)((?<!--)--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
@@ -65,6 +91,10 @@ SECRET_TEXT = (
     # пароль прямо в команде: mysql -pПАРОЛЬ, curl -u имя:ПАРОЛЬ; в настройках redis: requirepass ПАРОЛЬ
     # у mysql после «-p » идёт имя базы, а у sshpass — сам пароль
     (re.compile(r"(\bsshpass(?:[ \t]+(?:-v|-P[ \t]*\S{1,100})){0,3}[ \t]+-p[ \t]*)" + VALUE), r"\1[скрыто]"),
+    (re.compile(r"(\b(?:docker|podman)[ \t]+login\b[^\n]{0,200}?\s-p[ \t]*)" + VALUE), r"\1[скрыто]"),
+    # строка настроек «password слово». Только слово целиком в строке: обычные фразы и «password required …» в PAM не трогаем
+    (re.compile(r"(?m)^([ \t]*(?:password|passwd|passphrase|secret|psk)[ \t]+)(?![=:|>])" + VALUE + r"(?=[ \t]*;?[ \t\r]*$)"), r"\1[скрыто]"),
+    (re.compile(r"(\blogin[ \t]+\S{1,100}[ \t]+password[ \t]+)" + VALUE), r"\1[скрыто]"),
     (re.compile(r"(\bredis-cli\b[^\n]{0,100}?\s(?:-a|--pass)[ \t]+)" + VALUE), r"\1[скрыто]"),
     (re.compile(r"(?m)^([ \t]*(?:[\w.:-]{1,60}>[ \t]*)?AUTH[ \t]+)\S+(?:[ \t]+\S+)?(?=[ \t\r]*$)"), r"\1[скрыто]"),
     (re.compile(r"(\b(?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks)/)[^\s\"'<>)]+"), r"\1[скрыто]"),
@@ -121,6 +151,8 @@ def inside(path, root):
 BLOCK_HEAD = re.compile(r":[ \t]*(?:[!&][^\s:]{1,40}[ \t]+){0,2}([|>][-+0-9]{0,2})?[ \t]*(?:(?<=[ \t])#.*)?\r?$")
 BLOCK_KEY = re.compile("(?i)(?:" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*$""")
 YAML_KEY = re.compile(r"""([ \t]*(?:-[ \t]+)*)["']?([\w.-]+)["']?[ \t]*""")
+NAME_LINE = re.compile(r"""(?i)[ \t]*(?:-[ \t]+)?["']?name["']?[ \t]*:[ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*\r?""")
+VALUE_KEY = re.compile(r"""[ \t]*(?:-[ \t]+)?["']?value["']?[ \t]*""")
 YAML_PAIR = re.compile(r"""(?:-[ \t]+)*["']?[\w.-]{1,100}["']?[ \t]*:(?:\s|$)""")
 
 
@@ -138,7 +170,11 @@ def _hide_blocks(text):
         line = lines[i]
         i += 1
         head = BLOCK_HEAD.search(line) if len(line) <= 400 and ":" in line else None
-        if not head or not BLOCK_KEY.search(line[:head.start()]):
+        if not head:
+            continue
+        # «- name: DB_PASSWORD», а под ним «value: |»
+        named = i > 1 and len(lines[i - 2]) <= 400 and NAME_LINE.fullmatch(lines[i - 2]) and VALUE_KEY.fullmatch(line[:head.start()])
+        if not named and not BLOCK_KEY.search(line[:head.start()]):
             continue
         key = YAML_KEY.fullmatch(line[:head.start()])
         if not key and not head[1]:   # обычная фраза с двоеточием в конце

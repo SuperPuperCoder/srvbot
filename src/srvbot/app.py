@@ -10,6 +10,8 @@ from telebot import types
 from .config import STATE_DIR, redact
 
 log = logging.getLogger("srvbot")
+READY_AFTER = 60
+READY_FILE = os.path.join(STATE_DIR, "ready")   # тот же путь — READY в inst.sh
 
 COMMANDS = [("menu", "Панель управления"), ("status", "Состояние сервера"), ("ai", "Спросить ИИ"),
             ("ps", "Процессы (/ps имя — поиск)"), ("sh", "Выполнить команду (PIN)"),
@@ -56,6 +58,27 @@ def startup(net_note):
     notify(text, main_kb())
 
 
+def report_ready():
+    """Установщик ждёт эту отметку: версия, которая падает через полминуты, не должна считаться рабочей."""
+    from .routes.selfupdate import confirmed
+    from .tg import bot
+    time.sleep(READY_AFTER)
+    while True:
+        try:
+            bot.get_me()
+            break
+        except Exception:  # noqa: BLE001
+            time.sleep(10)
+    try:
+        with open(READY_FILE + ".tmp", "w", encoding="ascii") as f:
+            f.write(os.environ.get("INVOCATION_ID", ""))   # номер запуска от systemd: старая отметка не подойдёт
+        os.replace(READY_FILE + ".tmp", READY_FILE)
+    except OSError as e:
+        log.warning("отметка о запуске не записана: %s", e)
+        return
+    confirmed()
+
+
 def main():
     setup_logging()
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -65,7 +88,7 @@ def main():
     net_note = setup_network()
     log.info("%s готов, связь с Telegram: %s", routes.__name__, net_note or "системная")
     safe(bot.set_my_commands, [types.BotCommand(*c) for c in COMMANDS if c[0] != "ai" or ai.enabled()])
-    for target in (metrics.sampler, caches.refresher, monitor.monitor, monitor.keepalive):
+    for target in (metrics.sampler, caches.refresher, monitor.monitor, monitor.keepalive, report_ready):
         threading.Thread(target=target, name=target.__name__, daemon=True).start()
     startup(net_note)
     bot.infinity_polling(timeout=30, long_polling_timeout=25, skip_pending=True,

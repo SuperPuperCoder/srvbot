@@ -89,12 +89,19 @@ def test_update_command(user, calls, github):
     assert not [c for c in calls[n:] if c[0] == "selfupdate"]
 
 
-def test_result_after_restart(github):
+def test_result_after_restart(github, monkeypatch):
     assert selfupdate.started_note() == ""
     github.state["selfupdate"] = [VERSION, time.time() - 60]
-    assert "поставлено" in selfupdate.started_note()
+    said = []
+    monkeypatch.setattr(selfupdate, "notify", said.append)
+    note = selfupdate.started_note()
+    assert "Проверяю" in note and "✅" not in note and "selfupdate" in github.state   # упадёт — прежняя версия скажет об откате
+    selfupdate.confirmed()
+    selfupdate.confirmed()
+    assert len(said) == 1 and "поставлено" in said[0] and selfupdate.started_note() == ""
     github.state["selfupdate"] = ["99.1", time.time() - 60]
-    assert "99.1 не заработала" in selfupdate.started_note()
+    selfupdate.confirmed()
+    assert len(said) == 1 and "99.1 не заработала" in selfupdate.started_note() and selfupdate.started_note() == ""
     for old in (["99.1", time.time() - 10 ** 6], "мусор", [1, 2]):
         github.state["selfupdate"] = old
         assert selfupdate.started_note() == ""

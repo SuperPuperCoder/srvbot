@@ -160,4 +160,33 @@ is "$(cat /srv/demo/main.py)" "$work # v2"; is "$(ls /srv/demo | tr '\n' ' ')" "
 want 0 "RESULT ok" srvctl rollback demo "$(newest)"
 is "$(cat /srv/demo/main.py)" "$work"; is "$(cat /srv/demo/app.db)" 1; is "$(ls /srv/demo | tr '\n' ' ')" "app.db main.py "
 
+echo "== обновление настоящим установщиком: сорванное возвращает и код, и библиотеки"
+rm -f /etc/srvbot/bots.d/*.conf; mkdir -p /etc/srvbot /opt/srvbot/src /srv/next
+printf 'BOT_TOKEN=x\nADMIN_IDS=1\nTERMINAL_PIN_HASH=x\nMANAGED_UNITS=\nPREFER_IPV4=0\n' > /etc/srvbot/config.env
+echo ALLOW_ADMIN=0 > /etc/srvbot/policy
+cp -R inst.sh src scripts /srv/next/
+next() {   # next <версия> <psutil> <что делает бот> — вместо бота маленькая программа
+  echo "VERSION = \"$1\"" > /srv/next/src/srvbot/__init__.py
+  sed "s/psutil==[0-9.]*/psutil==$2/" inst.sh > /srv/next/inst.sh
+  printf 'import os, sys, time, psutil, telebot\nready = lambda: open("/var/lib/srvbot/ready", "w").write(os.environ["INVOCATION_ID"])\n%s\n' "$3" \
+    > /srv/next/src/srvbot/__main__.py
+}
+now() { echo "$(sed -n 's/^VERSION = "\(.*\)"/\1/p' /opt/srvbot/src/srvbot/__init__.py) $(/opt/srvbot/.venv/bin/pip list 2>/dev/null | sed -n 's/^psutil *//p') $(systemctl is-active srvbot)"; }
+good='ready(); time.sleep(9999)'
+next 1.0 7.2.2 "$good"; cp -R /srv/next/src/srvbot /opt/srvbot/src/
+want 0 "обновлён" bash /srv/next/inst.sh update --force; is "$(now)" "1.0 7.2.2 active"
+next 2.0 99.0 "$good"
+want 1 "ничего не менял" bash /srv/next/inst.sh update; is "$(now)" "1.0 7.2.2 active"
+next 2.0 7.1.0 'time.sleep(20); sys.exit(1)'
+want 1 "откат выполнен" bash /srv/next/inst.sh update; is "$(now)" "1.0 7.2.2 active"
+echo "-- установку оборвали посередине"
+next 2.0 7.1.0 'time.sleep(9999)'
+systemd-run --quiet --collect --unit=srvbot-selfupdate /bin/bash /srv/next/inst.sh update
+for _ in $(seq 60); do grep -q '"2.0"' /opt/srvbot/src/srvbot/__init__.py && break; sleep 1; done
+is "$(grep -c '"2.0"' /opt/srvbot/src/srvbot/__init__.py)" 1; sleep 2
+systemctl stop srvbot-selfupdate; is "$(now)" "1.0 7.2.2 active"
+next 2.0 7.1.0 "$good"
+want 0 "1.0 → 2.0" bash /srv/next/inst.sh update; is "$(now)" "2.0 7.1.0 active"
+systemctl stop srvbot
+
 echo; [ "$fails" = 0 ] && echo "ВСЁ РАБОТАЕТ" || { echo "ОШИБОК: $fails"; exit 1; }

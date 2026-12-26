@@ -127,7 +127,7 @@ HARNESS = r'''
 set -euo pipefail
 cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCTL=$1/sbin/srvctl#" \
   -e "s#^readonly AUTOUPD=.*#AUTOUPD=$1/sbin/vps-autoupdate.sh#" -e "s#^readonly UNIT_DIR=.*#UNIT_DIR=$1/units#" \
-  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e "s#^readonly CONF_DIR=.*#CONF_DIR=$1/etc#" -e '/^main "\$@"/d' inst.sh > lib.sh
+  -e "s#^readonly BACKUPS=.*#BACKUPS=$1/backups#" -e "s#^readonly READY=.*#READY=$1/ready#" -e "s#^readonly BOTS_D=.*#BOTS_D=$1/bots.d#" -e "s#^readonly CONF_DIR=.*#CONF_DIR=$1/etc#" -e '/^main "\$@"/d' inst.sh > lib.sh
 mkdir -p app sbin units
 . ./lib.sh
 chown() { :; }; systemctl() { :; }; wait_active() { BAD=(); }
@@ -207,6 +207,64 @@ yes [ "$(who root /root/demo)" = root ]; yes [ "$(who root /opt)" = root ]; yes 
 no eval "(who root /opt/demo srvbot) 2>/dev/null"; no eval "(who root /opt someone) 2>/dev/null"
 echo ALL-OK
 '''
+
+
+# Обновление, которое срывается на разных шагах. Библиотеки и systemd подставные, порядок шагов и откат — настоящие
+BROKEN_UPDATE = HARNESS.split("# старая версия одним файлом")[0] + r'''
+for f in step_config step_packages step_prefer_ipv4 init_registry step_autoupdate step_bots step_secrets step_ssh \
+  visudo useradd usermod sleep show_journal; do eval "$f() { :; }"; done
+install() { mkdir -p "${!#}"; }
+id() { echo systemd-journal; }; installed() { return 0; }
+eval "real_$(declare -f put_file)"; put_file() { if [[ $1 == /etc/* ]]; then cat > /dev/null; else real_put_file "$@"; fi; }
+code() { mkdir -p "$1/srvbot"; echo "VERSION = \"$2\"" > "$1/srvbot/__init__.py"; echo > "$1/srvbot/__main__.py"
+         echo "$2" > "$3/srvctl"; echo "$2" > "$3/vps-autoupdate.sh"; }
+step_unpack() { WORK=$(mktemp -d); code "$WORK" "$NEXT" "$WORK"; NEW_VER=$NEXT; }
+# библиотеки «стоят», если в venv записано их число
+python3() { mkdir -p "$3/bin"; printf '#!/bin/bash\n[ ! -e "%s/nopip" ] || exit 1\necho "$LIBS" > "%s/libs"\n' "$PWD" "$3" > "$3/bin/python"; command chmod +x "$3/bin/python"
+            echo "home=$3/bin" > "$3/pyvenv.cfg"; }
+reqs_ok() { [ "$(cat app/.venv/libs 2>/dev/null)" = "$LIBS" ]; }
+step_start() { echo start >> log; [ ! -e nostart ]; }
+RESTARTS=0
+systemctl() { case "$*" in *InvocationID*) echo run1 ;; *) echo "$*" >> log ;; esac; }
+restarts() { if [ -e crash ]; then echo x >> crash; wc -l < crash; else echo 0; fi; }
+from_bot() { [ -e bybot ]; }
+state() { echo "$(ver) $(cat sbin/srvctl) $(cat app/.venv/libs)"; }
+upd() { set +e; ( set -e; trap on_exit EXIT; mode_update ) > out 2>&1; RC=$?; set -e; }
+was() { yes [ "$(state)" = "$1" ]; no [ -e app/.venv.new ]; no [ -e app/.venv.old ]; no [ -e backups/.part ]; }
+
+export LIBS=1; code app/src 1.0 sbin; mv sbin/srvctl sbin/s; mv sbin/s sbin/srvctl; mv sbin/vps-autoupdate.sh sbin/a; mv sbin/a sbin/vps-autoupdate.sh
+python3 -m venv app/.venv; app/.venv/bin/python; echo run1 > ready
+was "1.0 1.0 1"
+export LIBS=2 NEXT=2.0
+touch nopip; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"; no [ -e log ]; no [ -d backups ]; yes grep -q 'ничего не менял' out   # библиотеки не скачались: ничего не тронуто
+command rm nopip
+touch nostart; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"; yes grep -q 'restart srvbot' log   # не запустилась
+command rm nostart
+echo old > ready; echo > crash; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"; yes grep -q 'упал вскоре' out       # упала позже
+command rm crash
+touch bybot; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"                      # жива, но без Telegram
+echo run1 > ready
+step_ssh() { false; }; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"                              # любая ошибка посреди установки
+step_ssh() { die "нет"; }; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"
+step_ssh() { kill -TERM "$BASHPID"; :; }; upd; yes [ $RC = 143 ]; was "1.0 1.0 1"          # прервали
+step_ssh() { :; }
+upd; yes [ $RC = 0 ]; was "2.0 2.0 2"; no grep -q 'venv.new' app/.venv/pyvenv.cfg          # причина ушла — повтор разрешён
+upd; yes grep -q 'уже установлена' out
+command rm -r app/.venv; upd; yes [ $RC = 0 ]; was "2.0 2.0 2"                             # та же версия, но библиотек нет
+# обновляли руками, а сети до Telegram нет: откат не поможет, оставляем новую
+command rm bybot; echo old > ready; NEXT=3.0; upd; yes [ $RC = 0 ]; was "3.0 3.0 2"; yes grep -q 'не связался' out
+echo ALL-OK
+'''
+
+
+@pytest.mark.skipif(not BASH, reason="нужен bash")
+def test_broken_update_restores_code_and_libraries(tmp_path):
+    shutil.copy(ROOT / "inst.sh", tmp_path)
+    (tmp_path / "h.sh").write_text(BROKEN_UPDATE, encoding="utf-8", newline="\n")
+    r = subprocess.run([BASH, "h.sh", tmp_path.as_posix()], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", env={**os.environ, "PY": sys.executable, "PYTHONUTF8": "1"})
+    out = tmp_path / "out"
+    assert "ALL-OK" in r.stdout, r.stdout + r.stderr + (out.read_text(encoding="utf-8", errors="replace") if out.exists() else "")
 
 
 @pytest.mark.skipif(not BASH, reason="нужен bash")

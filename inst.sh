@@ -47,6 +47,7 @@ readonly MCP_BIN=/usr/local/bin/srvbot-mcp
 readonly MCP_CONF=$CONF_DIR/mcp.env
 readonly MCP_SUDO=/etc/sudoers.d/srvbot-mcp
 readonly AUTOUPD=/usr/local/sbin/vps-autoupdate.sh
+readonly READY=/var/lib/srvbot/ready          # бот пишет сюда номер своего запуска, когда проработал минуту и связался с Telegram
 readonly UNIT_DIR=/etc/systemd/system
 readonly GAI_CONF=/etc/gai.conf
 readonly GAI_LINE='precedence ::ffff:0:0/96  100'   # IPv4-адреса — с наивысшим приоритетом
@@ -80,8 +81,21 @@ CHANGED=()     # файлы, которые реально изменились 
 NEW_TIMER=0    # 1 — таймер автообновления создан в этот запуск
 WORK=""        # временная папка с распакованным bot.zip
 
-cleanup() { [ -n "$WORK" ] && rm -rf "$WORK"; return 0; }
-trap cleanup EXIT
+UPDATING=0     # 1 — идёт замена версии: чем бы ни кончился скрипт, кроме успеха, вернуть прежнюю
+
+on_exit() {
+  local rc=$?
+  trap - EXIT; trap '' INT TERM HUP   # откат прерывать нельзя
+  if [ "$UPDATING" = 1 ]; then
+    warn "Обновление не удалось — возвращаю прежнюю версию из $LAST_BACKUP"
+    ( restore_from "$LAST_BACKUP" ) || warn "откат не удался. Вручную: bash inst.sh rollback"
+    [ "$rc" != 0 ] || rc=1
+  fi
+  [ -z "$WORK" ] || rm -rf "$WORK"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM HUP
 
 # put_file_from_pipe — то же, что put_file, но для вызова в конвейере (cmd | put_file_from_pipe):
 # конвейер идёт в подоболочке, поэтому CHANGED здесь не обновляется — только запись файла.
@@ -128,6 +142,22 @@ wait_active() {
   done
   return 1
 }
+# Новая версия принята, когда сама это подтвердит. Без связи с Telegram возвращаем прежнюю, только если обновляли из бота:
+# тогда связь точно была. При обновлении руками причина может быть в сети, и откат не поможет
+wait_ready() {
+  local i id before
+  echo "   жду минуту: не упадёт ли новая версия и ответит ли ей Telegram"
+  before=$(restarts srvbot)
+  for ((i = 0; i < 50; i++)); do
+    id=$(systemctl show -p InvocationID --value srvbot)
+    if [ -n "$id" ] && [ "$(cat "$READY" 2>/dev/null)" = "$id" ]; then ok "srvbot проработал минуту, связь с Telegram есть"; return 0; fi
+    if [ "$(restarts srvbot)" != "$before" ]; then warn "srvbot упал вскоре после запуска:"; show_journal srvbot; return 1; fi
+    sleep 3
+  done
+  if from_bot; then warn "новая версия не связалась с Telegram:"; show_journal srvbot; return 1; fi
+  warn "srvbot работает, но с Telegram пока не связался. Проверь сеть: journalctl -u srvbot -n 30"
+}
+from_bot() { grep -qs 'srvbot-selfupdate' /proc/self/cgroup; }
 restarts() { local u; for u; do echo "$u $(systemctl show -p NRestarts --value "$u")"; done; }
 
 show_journal() { journalctl -u "$1" -n "${2:-15}" --no-pager -o cat 2>/dev/null | sed 's/^/    /'; }
@@ -475,14 +505,20 @@ step_config() {   # $1 = new — спросить токен/админа зан
 
 # Бэкап текущей версии srvbot (код, srvctl, vps-autoupdate.sh)
 backup_current() {
-  local dst cur
+  local dst cur name
   cur=$(code_dir)
   has_code "$cur" || return 0
-  dst="$BACKUPS/$(date +%Y%m%d-%H%M%S)"
+  rm -rf "$BACKUPS/.part"
+  dst=$BACKUPS/.part   # готовое имя — только целой копии: на обрывок откатываться нельзя
   install -d -m 700 "$BACKUPS" "$dst"
   if [ -d "$cur/srvbot" ]; then cp -Rp "$cur/srvbot" "$dst/"; else cp -p "$cur/bot.py" "$dst/"; fi
   cp -p "$SRVCTL" "$dst/" 2>/dev/null || true
   cp -p "$AUTOUPD" "$dst/" 2>/dev/null || true
+  if [ -d "$APP/.venv" ]; then   # библиотеки — вместе с кодом: при откате сети может не быть. Жёсткие ссылки места не занимают
+    cp -al "$APP/.venv" "$dst/venv" 2>/dev/null || { rm -rf "$dst/venv"; cp -a "$APP/.venv" "$dst/venv"; }
+  fi
+  while name=$BACKUPS/$(date +%Y%m%d-%H%M%S); [ -e "$name" ]; do sleep 1; done   # два бэкапа в одну секунду
+  mv "$dst" "$name"; dst=$name
   ls -1d "$BACKUPS"/*/ 2>/dev/null | sort | head -n -"$KEEP_BACKUPS" | xargs -r rm -rf
   LAST_BACKUP=$dst
   ok "бэкап прошлой версии: $dst"
@@ -552,12 +588,16 @@ EOF
 }
 
 # Проверяет, что в venv стоят нужные версии: reqs_ok "пакет==версия" …
+# Стоят ли нужные версии. С REQS_MIN=1 годятся и более новые: их ставит автообновление
 reqs_ok() {
   "$APP/.venv/bin/python" - "$@" <<'PY' 2>/dev/null
-import importlib.metadata as md, sys
+import importlib.metadata as md, os, re, sys
+def key(v):
+    return [int(x) for x in re.findall(r"\d+", v)]
 for r in sys.argv[1:]:
     name, _, ver = r.partition("==")
-    if ver and md.version(name) != ver or not ver and not md.version(name):
+    have = md.version(name)
+    if have != ver and not (os.environ.get("REQS_MIN") and key(have) >= key(ver)):
         sys.exit(1)
 PY
 }
@@ -565,8 +605,42 @@ PY
 # Библиотека ставится, только если пользователь подключил ИИ
 install_ai_lib() {
   reqs_ok "${PY_AI[@]}" && return 0
-  if "$APP/.venv/bin/pip" install -q --disable-pip-version-check "${PY_AI[@]}"; then CHANGED+=(venv)
+  if "$APP/.venv/bin/python" -m pip install -q --disable-pip-version-check "${PY_AI[@]}"; then CHANGED+=(venv)
   else warn "библиотека для ИИ не установилась — остальные разделы бота работают"; fi
+}
+
+libs_ok() {
+  reqs_ok "${PY_REQS[@]}" || return 1
+  [ -z "$(get_conf AI_API_KEY "")" ] || reqs_ok "${PY_AI[@]}"
+}
+
+# Собирает библиотеки рядом с рабочими. Не скачались — выходим, пока на сервере ничего не изменилось
+prepare_venv() {
+  local new=$APP/.venv.new had_ai=0
+  rm -rf "$new"
+  if libs_ok; then return 0; fi
+  step "Библиотеки"
+  install -d -m 755 -o root -g root "$APP"
+  if ! { python3 -m venv "$new" && "$new/bin/python" -m pip install -q --disable-pip-version-check -U pip "${PY_REQS[@]}"; }; then
+    rm -rf "$new"; die "библиотеки не установились. Код и библиотеки прежние, ничего не менял"
+  fi
+  if [ -n "$(get_conf AI_API_KEY "")" ] && ! "$new/bin/python" -m pip install -q --disable-pip-version-check "${PY_AI[@]}"; then
+    "$APP/.venv/bin/python" -c 'import anthropic' 2>/dev/null && had_ai=1
+    if [ "$had_ai" = 1 ]; then rm -rf "$new"; die "библиотека для ИИ не установилась. Код и библиотеки прежние, ничего не менял"; fi
+    warn "библиотека для ИИ не установилась — остальные разделы бота работают"
+  fi
+}
+
+use_new_venv() {   # ставит подготовленные библиотеки на место рабочих
+  local new=$APP/.venv.new
+  [ -d "$new" ] || return 0
+  # в скриптах вроде bin/pip записан полный путь к папке
+  { grep -rlIF -- "$new" "$new/bin" "$new/pyvenv.cfg" || true; } | xargs -r sed -i "s#$new#$APP/.venv#g"
+  rm -rf "$APP/.venv.old"
+  if [ -d "$APP/.venv" ]; then mv "$APP/.venv" "$APP/.venv.old"; fi
+  mv "$new" "$APP/.venv"
+  rm -rf "$APP/.venv.old"
+  CHANGED+=(venv)
 }
 
 step_srvbot() {
@@ -574,15 +648,8 @@ step_srvbot() {
   id srvbot >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$APP" --shell /usr/sbin/nologin srvbot
   grep -qw systemd-journal <<< "$(id -nG srvbot)" || usermod -aG systemd-journal srvbot
   install -d -m 755 -o root -g root "$APP"
+  use_new_venv
   install_payload "$WORK"
-
-  # venv: создаём один раз, пакеты ставим только если версии не совпадают
-  [ -x "$APP/.venv/bin/python" ] || python3 -m venv "$APP/.venv"
-  if ! reqs_ok "${PY_REQS[@]}"; then
-    "$APP/.venv/bin/pip" install -q --disable-pip-version-check -U pip "${PY_REQS[@]}"
-    CHANGED+=(venv)
-  fi
-  if [ -n "$(get_conf AI_API_KEY "")" ]; then install_ai_lib; fi
   chown -R root:root "$APP"
 
   local sudo_tmp
@@ -809,6 +876,7 @@ mode_install() {
   step_config
   ask_system
   step_packages
+  prepare_venv
   backup_current
   step_srvbot
   step_autoupdate
@@ -831,26 +899,27 @@ mode_update() {
   step "Обновление srvbot ${old_ver:-?}"
   step_unpack
   step_prefer_ipv4   # даже если версия srvbot та же
-  if ! payload_differs && [ "$force" != --force ]; then
+  if ! payload_differs && [ "$force" != --force ] && REQS_MIN=1 libs_ok; then
     ok "уже установлена эта версия (${NEW_VER:-?}). Проверить всё заново: bash inst.sh update --force"
     return 0
   fi
   step_packages
   init_registry
   step_config
+  prepare_venv
   backup_current
+  UPDATING=1; CHANGED+=(update)   # запущенный процесс мог остаться от другой версии — перезапускаем всегда
   step_srvbot
   step_autoupdate
   step_bots update
   step_secrets
   step_ssh
-  if step_start; then
+  if step_start && wait_ready; then
+    UPDATING=0
     echo; ok "srvbot обновлён: ${old_ver:-?} → ${NEW_VER:-?}. Боты не перезапускались, если их службы не менялись."
     return 0
   fi
-  [ -n "${LAST_BACKUP:-}" ] || die "srvbot не запустился, а бэкапа нет"
-  warn "Новая версия не запустилась — откатываю на $LAST_BACKUP"
-  restore_from "$LAST_BACKUP"
+  return 1   # прежнюю версию вернёт on_exit
 }
 
 restore_from() {
@@ -858,6 +927,11 @@ restore_from() {
   has_code "$b" || die "в бэкапе $b нет кода бота"
   for f in srvctl vps-autoupdate.sh; do [ -f "$b/$f" ] || die "в бэкапе $b нет $f"; done
   CHANGED=()
+  if [ -d "$b/venv" ]; then
+    rm -rf "$APP/.venv.new"
+    if cp -a "$b/venv" "$APP/.venv.new"; then use_new_venv
+    else rm -rf "$APP/.venv.new"; warn "библиотеки из бэкапа не скопировались, оставил нынешние"; fi
+  fi
   install_payload "$b"
   write_unit
   systemctl daemon-reload

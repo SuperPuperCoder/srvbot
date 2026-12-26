@@ -162,6 +162,11 @@ def test_hidden_password_is_never_overwritten(host):
     "CREATE USER a IDENTIFIED BY 'hunter22'",
     "mysqldump -u root -phunter22 db", "curl -s -u bob:hunter22 https://x", "requirepass hunter22", "APP_KEY=hunter22",
     "encryption_key: hunter22", "Cookie: sid=hunter22", "Пароль: hunter22",
+    "- name: DB_PASSWORD\n  value: hunter22\n", '- name: "API_TOKEN"\n  value: "hunter22"', "- name: DB_PASSWORD\n  value: |\n    hunter22\n",
+    '{"name": "DB_PASSWORD", "value": "hunter22"}', '{"value": "hunter22", "name": "DB_PASSWORD"}', "- value: hunter22\n  name: DB_PASSWORD",
+    "docker login -u bob -p hunter22 reg.io", "podman login -phunter22", "password hunter22", "  password hunter22;", "creds: hunter22",
+    "machine h login bob password hunter22", 'password = """\nhunter22\n"""\nx = 1', "token: '''a\nhunter22'''", "mint_token=hunter22",
+    "max_password: hunter22",
     "password:\n  hunter22", "password:   # общий\r\n\r\n  hunter22\r\n", "- db_password:\n    hunter22", '"password":\n  "hunter22"',
     "password: |\n  hunter22", "password: >-\n\n  a\n    b\n  hunter22", "x:\n  token: !!str |2\n      hunter22", "my db password: |\n  hunter22",
     "passwords:\n  - a\n  - hunter22", "passwords:\n- a\n- hunter22", "tokens:\n  # старый\n  - hunter22",
@@ -177,6 +182,8 @@ def test_secrets_are_hidden(line):
 
 
 @pytest.mark.parametrize("text", [
+    "max_tokens: 4096", "password_min_length: 8", '"maxTokens": 4096,', "token_count=5", "MAX_TOKENS=4096", "token_ttl: 3600",
+    "- name: PORT\n  value: 80", '{"name": "PORT", "value": "80"}', "password required pam_unix.so", "password incorrect for bob",
     "PINNED=1", "SPIN=2", "ping=5", "pinned: yes", "pin == 5", "token:\n  ttl: 30\n  name: x", "secrets:\n  - db\n  - web",
     "secrets:\n  - source: db\n    target: x", "tokens: []", "mysql -u root -p shop", "ssh -p 2222 host", "sshpass -e ssh -p 22 host",
     "auth required pam_unix.so", "AUTH failed for user bob from 1.1.1.1", "password:\nport: 80", "password:\n", "  password:\n  port: 80",

@@ -9,7 +9,7 @@ from ..services import release
 from ..shell import run, srvctl
 from ..state import STATE, save_state
 from ..text import ANSI, esc, pre
-from ..tg import BACK, send
+from ..tg import BACK, notify, send
 from ..validators import matches
 
 UNIT = "srvbot-selfupdate"
@@ -34,7 +34,8 @@ def screen(ctx):
         return
     ctx.show(f"⬆️ <b>srvbot {VERSION} → {esc(v)}</b>\nЧто нового: {release.link(v)}\n\n"
              "⚠️ Новый код получит root на этом сервере. Файлы сверю с контрольными суммами релиза. "
-             "Если версия не запустится, вернусь на прежнюю.\nБот пропадёт примерно на минуту, остальные службы продолжат работать.",
+             "Если версия не заработает, вернусь на прежнюю.\nБот пропадёт на несколько секунд, а итог напишет через минуту-две. "
+             "Остальные службы продолжат работать.",
              [[("⬆️ Обновить 🔒", f"self:go:{v}"), BACK]])
 
 
@@ -65,14 +66,30 @@ def finish(ctx, text):
     ctx.show(text, [[("⬆️ Ещё раз", "self"), BACK]])
 
 
-def started_note():
-    """Строка для сообщения о запуске, если бот перезапустился из-за обновления. Запись не стираем: новая версия
-    может упасть уже после этого сообщения, и тогда прежняя, вернувшись, должна сказать об откате."""
+def _target():
+    """Версия, которую сейчас ставят, или None."""
     job = STATE.get("selfupdate")
-    if not (isinstance(job, list) and len(job) == 2 and isinstance(job[0], str) and isinstance(job[1], (int, float))):
+    if isinstance(job, list) and len(job) == 2 and isinstance(job[0], str) and isinstance(job[1], (int, float)) \
+            and 0 <= time.time() - job[1] < 2 * WAIT:
+        return job[0]
+    return None
+
+
+def confirmed():
+    """Бот проработал минуту и связался с Telegram — только теперь обновление удалось."""
+    if _target() == VERSION:
+        STATE.pop("selfupdate")
+        save_state()
+        notify(f"✅ Обновление до {VERSION} поставлено, бот работает")
+
+
+def started_note():
+    """Строка для сообщения о запуске, если бот перезапустился из-за обновления. Пока новая версия не подтвердилась,
+    запись не стираем: если она упадёт, прежняя, вернувшись, должна сказать об откате."""
+    v = _target()
+    if v is None:
         return ""
-    if not 0 <= time.time() - job[1] < 2 * WAIT:
-        return ""
-    if job[0] == VERSION:
-        return f"\n✅ Обновление до {VERSION} поставлено"
-    return f"\n⚠️ Версия {esc(job[0])} не заработала, вернулась {VERSION}. Подробности: <code>srvctl selfupdlog</code> на сервере"
+    if v == VERSION:
+        return "\n⏳ Проверяю новую версию, итог напишу через минуту"
+    STATE.pop("selfupdate")   # сохранит startup
+    return f"\n⚠️ Версия {esc(v)} не заработала, вернулась {VERSION}. Подробности: <code>srvctl selfupdlog</code> на сервере"

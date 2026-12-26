@@ -13,6 +13,8 @@ from conftest import ROOT
 START = """
 import os, sys, telebot
 telebot.apihelper.API_URL = os.environ["FAKE_API"] + "/bot{0}/{1}"
+import srvbot.app
+srvbot.app.READY_AFTER = 0
 from srvbot.app import main
 main()
 """
@@ -49,13 +51,14 @@ def test_bot_starts_polls_and_answers(tmp_path):
             pass
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONUTF8": "1", "TG_IPV6": "on", "STATE_DIRECTORY": str(tmp_path),
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONUTF8": "1", "TG_IPV6": "on", "STATE_DIRECTORY": str(tmp_path), "INVOCATION_ID": "run-7",
            "FAKE_API": f"http://127.0.0.1:{srv.server_port}"}
     log = open(tmp_path / "log", "w+", encoding="utf-8")
     p = subprocess.Popen([sys.executable, "-c", START], env=env, stdout=log, stderr=log)
     try:
         end = time.time() + 30
-        while time.time() < end and p.poll() is None and not any("Выбери раздел" in t for _, t in seen):
+        while time.time() < end and p.poll() is None and not (any("Выбери раздел" in t for _, t in seen)
+                                                                   and (tmp_path / "ready").exists()):
             time.sleep(0.05)
         alive = p.poll() is None
     finally:
@@ -69,6 +72,7 @@ def test_bot_starts_polls_and_answers(tmp_path):
     assert alive, out
     assert any("srvbot" in t or "Сервер загрузился" in t for t in texts), (seen, out)
     assert any("Выбери раздел" in t for t in texts), (seen, out)
+    assert (tmp_path / "ready").read_text() == "run-7", out   # этой отметки ждёт установщик
     assert os.environ["BOT_TOKEN"] not in out
 
 
