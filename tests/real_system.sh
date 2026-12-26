@@ -113,6 +113,14 @@ want 0 '"isError": false' mcp_ask write_file '{"path":"/home/site/a.txt","conten
 is "$(cat /home/site/a.txt)" ok; is "$(stat -c %U /home/site/a.txt)" srvbot-mcp
 want 0 "uid=" mcp_ask run_command '{"command":"id"}'
 want 0 "(srvbot-mcp)" mcp_ask run_command '{"command":"id"}'
+{ echo 'MCP_USER=srvbot-mcp; warn() { echo "! $*"; }'; sed -n '/^check_mcp_access() {/,/^}/p' inst.sh; echo 'check_mcp_access "$@"'; } > /tmp/access.sh
+mkdir -p /srv/www/sub; echo 1 > /srv/www/sub/a.txt
+is "$(bash /tmp/access.sh read /srv/www)" ""
+want 0 "нет прав на запись" bash /tmp/access.sh full /srv/www
+chown srvbot-mcp /srv/www
+want 0 "например /srv/www/sub" bash /tmp/access.sh full /srv/www
+chown -R srvbot-mcp /srv/www; echo 1 > /srv/www/.env
+is "$(bash /tmp/access.sh full /srv/www)" ""
 echo видно > /tmp/real-tmp.txt
 want 0 "real-tmp.txt" sandbox sudo -n /usr/local/sbin/srvctl ls /tmp
 want 0 "видно" sandbox sudo -n /usr/local/sbin/srvctl head /tmp/real-tmp.txt

@@ -39,21 +39,36 @@ SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "
 # Копия секретного файла — тоже секрет: config.env.bak-20260101-120000, .env~, server.key.old
 COPY_SUFFIX = re.compile(r"(~|\.(bak|old|orig|save|copy|tmp|swp|mcp-bak|\d+)([-_.]?\d[\d-]*)?)$")
 SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials")
+# Начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
+SECRET_KEY = (r"((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization"
+              r"|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|пароль)[\w-]{0,64}")
+SHORT_KEY = r"(?<![^\W_])(?:pin|psw)(?:_(?:code|hash))?"
+# Готовую метку берём без соседних скобок и запятых: повторный проход не должен ничего менять
+VALUE = r"""(\[скрыто\](?=[\s,}\]]|\Z)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""
 SECRET_TEXT = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
     (re.compile(r"\b(sk|ghp|gho|github_pat|glpat|xox[abp])[-_][A-Za-z0-9_-]{16,}"), "[скрыт токен]"),
-    # начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
-    (re.compile(r"""(?i)((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization"""
-                r"""|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|пароль)"""
-                r"""[\w-]{0,64}["']?[ \t]*(?:[=:]|,(?=[ \t]*["']))[ \t]*)(?:(?:bearer|basic)[ \t]+)?("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""),
-     r"\1[скрыто]"),
-    (re.compile(r"(?i)(--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
+    # список целиком, даже многострочный. Переводы строк оставляем: номера строк в файле не должны съехать
+    (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*[=:][ \t]*)\[(?![ \t]*\])"""
+                r"""((?:"(?:[^"\\]|\\.){0,2000}"?|'(?:[^'\\]|\\.){0,2000}'?|\[[^\]]{0,2000}\]?|[^\]\["']{1,2000}){0,5000}\]?)"""),
+     lambda m: m[1] + "[скрыто]" + "\n" * m[2].count("\n")),
+    # «|» и «>» в конце строки — не значение, а знак YAML: само значение ниже, его скрывает _hide_blocks
+    (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*(?:[=:]|,(?=[ \t]*["']))[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z)|\[[ \t]*\](?:[\s,}]|\Z))"""
+                r"(?:(?:bearer|basic)[ \t]+)?" + VALUE), r"\1[скрыто]"),
+    # короткие имена — только отдельным словом или после «_»: PINNED, SPIN и ping ни при чём
+    (re.compile(r"(?i)(" + SHORT_KEY + r"""["']?[ \t]*[=:](?!=)[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z))""" + VALUE), r"\1[скрыто]"),
+    (re.compile(r"(?i)((?<!--)--[\w-]{0,40}?(?:password|passwd|secret|token|api-?key)[ \t]+)[^\s-]\S*"), r"\1[скрыто]"),
     (re.compile(r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]*:)[^\s/]+@"), r"\1[скрыто]@"),
     (re.compile(r"(?i)(<[\w:-]{0,40}?(?:password|passwd|secret|token|api-?key)[\w-]{0,40}>)[^<\n]+"), r"\1[скрыто]"),
     (re.compile(r"(?i)(\bidentified[ \t]+by[ \t]+)('[^'\n]*'|\"[^\"\n]*\")"), r"\1[скрыто]"),
     # пароль прямо в команде: mysql -pПАРОЛЬ, curl -u имя:ПАРОЛЬ; в настройках redis: requirepass ПАРОЛЬ
-    (re.compile(r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|sshpass)\b[^\n]{0,100}?\s-p)[^\s]+"), r"\1[скрыто]"),
+    # у mysql после «-p » идёт имя базы, а у sshpass — сам пароль
+    (re.compile(r"(\bsshpass(?:[ \t]+(?:-v|-P[ \t]*\S{1,100})){0,3}[ \t]+-p[ \t]*)" + VALUE), r"\1[скрыто]"),
+    (re.compile(r"(\bredis-cli\b[^\n]{0,100}?\s(?:-a|--pass)[ \t]+)" + VALUE), r"\1[скрыто]"),
+    (re.compile(r"(?m)^([ \t]*(?:[\w.:-]{1,60}>[ \t]*)?AUTH[ \t]+)\S+(?:[ \t]+\S+)?(?=[ \t\r]*$)"), r"\1[скрыто]"),
+    (re.compile(r"(\b(?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks)/)[^\s\"'<>)]+"), r"\1[скрыто]"),
+    (re.compile(r"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n]{0,100}?\s-p)[^\s]+"), r"\1[скрыто]"),
     (re.compile(r"(\bcurl\b[^\n]{0,100}?\s(?:-u|--user)[ \t]*[^\s:]{1,100}:)\S+"), r"\1[скрыто]"),
     (re.compile(r"(?im)^([ \t]*(?:requirepass|masterauth)[ \t]+)\S+"), r"\1[скрыто]"),
     (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[скрыт токен]"),
@@ -103,7 +118,57 @@ def inside(path, root):
         return False
 
 
+BLOCK_HEAD = re.compile(r":[ \t]*(?:[!&][^\s:]{1,40}[ \t]+){0,2}([|>][-+0-9]{0,2})?[ \t]*(?:(?<=[ \t])#.*)?\r?$")
+BLOCK_KEY = re.compile("(?i)(?:" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*$""")
+YAML_KEY = re.compile(r"""([ \t]*(?:-[ \t]+)*)["']?([\w.-]+)["']?[ \t]*""")
+YAML_PAIR = re.compile(r"""(?:-[ \t]+)*["']?[\w.-]{1,100}["']?[ \t]*:(?:\s|$)""")
+
+
+def _hide_blocks(text):
+    """Значение под ключом: «password: |» или просто «password:», а сам пароль на следующих строках с отступом.
+
+    Не трогаем вложенные настройки (token: → ttl: 30, их строки проверяются сами) и список под словом «secrets»:
+    в docker compose там имена, а не пароли. Число строк не меняется."""
+    lines = text.split("\n")
+
+    def indent(s):
+        return len(s) - len(s.lstrip(" \t"))
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        head = BLOCK_HEAD.search(line) if len(line) <= 400 and ":" in line else None
+        if not head or not BLOCK_KEY.search(line[:head.start()]):
+            continue
+        key = YAML_KEY.fullmatch(line[:head.start()])
+        if not key and not head[1]:   # обычная фраза с двоеточием в конце
+            continue
+        base = len(key[1]) if key else indent(line)
+        first = i
+        while first < len(lines) and (not lines[first].strip() or not head[1] and lines[first].lstrip().startswith("#")):
+            first += 1
+        if first == len(lines):
+            continue
+        body, start = lines[first].strip(), indent(lines[first])
+        is_list = not head[1] and re.match(r"-\s", body) is not None
+        if start < base or start == base and not is_list:
+            continue
+        if not head[1] and (YAML_PAIR.match(body) or is_list and key[2].lower() == "secrets"):
+            continue
+        while i < len(lines):
+            s = lines[i].strip()
+            if s and i >= first and not (indent(lines[i]) > base or is_list and indent(lines[i]) == base and re.match(r"-\s", s)):
+                break
+            if s:
+                sign = "- " if is_list and s.startswith("- ") else "# " if not head[1] and s.startswith("#") else ""
+                lines[i] = lines[i][:indent(lines[i])] + sign + "[скрыто]" \
+                    + ("\r" if lines[i].endswith("\r") else "")
+            i += 1
+    return "\n".join(lines)
+
+
 def hide_secrets(text):
+    text = _hide_blocks(text)
     for rx, repl in SECRET_TEXT:
         text = rx.sub(repl, text)
     return text
@@ -126,7 +191,11 @@ def is_secret(path):
     while (shorter := COPY_SUFFIX.sub("", name)) not in ("", name):
         name = shorter
         names.append(name)
-    return any(p in SECRET_DIRS for p in parts) or any(fnmatch.fnmatchcase(n, rx) for n in names for rx in SECRET_NAMES)
+    if any(p in SECRET_DIRS for p in parts):
+        return True
+    # страница сайта credentials.html — не хранилище паролей, а вот её копия или заметки secrets.md остаются закрыты
+    page = names[0].startswith(("secrets", "credentials")) and names[0].endswith((".html", ".css", ".scss"))
+    return any(fnmatch.fnmatchcase(n, rx) for n in names for rx in SECRET_NAMES if not (page and rx in ("credentials*", "secrets*")))
 
 
 class Host:

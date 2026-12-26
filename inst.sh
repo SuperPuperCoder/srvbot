@@ -1116,6 +1116,25 @@ mcp_dir() {
   echo "$d"
 }
 
+# Режим «полный» не даёт прав на чужие файлы. Сами права не меняем, только говорим, чего не хватает
+check_mcp_access() {   # $1 — режим, $2 — папка
+  local d=$2 bad acl=rX
+  [ "$1" != full ] || acl=rwX
+  if ! runuser -u "$MCP_USER" -- test -r "$d" -a -x "$d"; then
+    warn "$d: у $MCP_USER нет прав на чтение$([ "$1" != full ] || echo " и запись"). Открыть (и :x на папки выше):"
+  elif [ "$1" != full ]; then return 0
+  elif ! runuser -u "$MCP_USER" -- test -w "$d"; then   # в саму папку пишется копия прежней версии файла
+    warn "$d: у $MCP_USER нет прав на запись, менять файлы ИИ не сможет. Открыть:"
+  else
+    bad=$(runuser -u "$MCP_USER" -- timeout 20 find "$d" -xdev -name '.?*' -prune -o \( -type f -o -type d \) ! -writable -print -quit 2>/dev/null || true)
+    [ -n "$bad" ] || return 0
+    warn "$d: часть файлов ИИ изменить не сможет, например $bad. Открыть:"
+  fi
+  echo "     setfacl -R -m u:$MCP_USER:$acl $d"
+  [ "$1" != full ] || echo "     setfacl -R -d -m u:$MCP_USER:$acl $d   # и для будущих файлов"
+  echo "   Это откроет и файлы с паролями. Закрыть каждый такой обратно: setfacl -x u:$MCP_USER файл"
+}
+
 mode_mcp() {
   installed || die "srvbot не установлен"
   if [ "${1:-}" = off ]; then
@@ -1137,6 +1156,9 @@ mode_mcp() {
   echo "Режим: 1 — только чтение; 2 — полный: ещё запись файлов и команды без root, каждое действие ты подтверждаешь."
   read -rp "Режим [1]: " a
   case $a in ""|1) ;; 2) mode=full ;; *) die "нужно 1 или 2" ;; esac
+  if [ "$mode" = full ]; then
+    warn "В папке с кодом бота или сайта ИИ сможет изменить то, что потом выполнится с правами этого бота. Читай каждую правку до «Да»."
+  fi
 
   setup_mcp_user
   if [ "$logs" = 1 ]; then usermod -aG systemd-journal "$MCP_USER"
@@ -1147,10 +1169,7 @@ MCP_MODE=$mode
 MCP_DIRS=${dirs[*]:-}
 MCP_LOGS=$logs
 EOF
-  for d in "${dirs[@]}"; do
-    runuser -u "$MCP_USER" -- test -r "$d" -a -x "$d" \
-      || warn "$d: у $MCP_USER нет прав на чтение. Открыть: setfacl -R -m u:$MCP_USER:rX $d (и :x на папки выше)"
-  done
+  for d in "${dirs[@]}"; do check_mcp_access "$mode" "$d"; done
   # проверяем тем же путём, каким ходит бот
   a=$(echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | runuser -u srvbot -- sudo -n "$SRVCTL" mcp 2>/dev/null || true)
   [[ $a == *'"host_status"'* ]] || die "сервер MCP не ответил: проверь sudo и $MCP_CONF"

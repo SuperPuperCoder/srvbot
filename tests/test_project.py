@@ -106,6 +106,23 @@ def test_mcp_dirs_are_checked_by_installer(tmp_path):
     assert r.stdout.split("\n")[:-1] == ["/usr/bin", "НЕТ /", "НЕТ /../etc", "НЕТ usr", "НЕТ /no/such", "НЕТ /proc", "НЕТ /usr;id"]
 
 
+@pytest.mark.skipif(not BASH, reason="нужен bash")
+def test_mcp_write_access_is_checked(tmp_path):
+    """Режим «полный» на папке root раньше включался молча, а правки потом не проходили."""
+    text = (ROOT / "inst.sh").read_text(encoding="utf-8")
+    fn = text[text.index("check_mcp_access() {"):text.index("mode_mcp() {")]
+    (tmp_path / "t.sh").write_text("""set -euo pipefail; MCP_USER=srvbot-mcp; warn() { echo "! $*"; }
+runuser() { shift 3; case "$1 ${2:-}" in "test -r") [[ $CAN == *r* ]] ;; "test -w") [[ $CAN == *w* ]] ;; timeout*) echo "$DEEP" ;; esac; }
+""" + fn + """for x in "read r" "read -" "full r" "full -" "full rw" "full rw /w/x.php"; do
+  read -r mode CAN DEEP <<< "$x"; echo "== $x"; check_mcp_access "$mode" /w; done\n""", encoding="utf-8", newline="\n")
+    r = subprocess.run([BASH, "t.sh"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    got = dict(x.split("\n", 1) for x in r.stdout.split("== ")[1:])
+    assert got["read r"] == got["full rw"] == "", r.stdout + r.stderr
+    assert "на чтение. " in got["read -"] and ":rX /w" in got["read -"] and "-d -m" not in got["read -"]
+    assert "нет прав на запись" in got["full r"] and ":rwX /w" in got["full r"] and "-d -m" in got["full r"]
+    assert "чтение и запись" in got["full -"] and "/w/x.php" in got["full rw /w/x.php"]
+
+
 HARNESS = r'''
 set -euo pipefail
 cd "$1"; sed -e "s#^readonly APP=.*#APP=$1/app#" -e "s#^readonly SRVCTL=.*#SRVCTL=$1/sbin/srvctl#" \

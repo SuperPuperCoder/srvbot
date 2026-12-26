@@ -161,10 +161,52 @@ def test_hidden_password_is_never_overwritten(host):
     "postgres://u:p@hunter22@h/x", "<db-password>hunter22</db-password>", "define('DB_PASSWORD', 'hunter22');",
     "CREATE USER a IDENTIFIED BY 'hunter22'",
     "mysqldump -u root -phunter22 db", "curl -s -u bob:hunter22 https://x", "requirepass hunter22", "APP_KEY=hunter22",
-    "encryption_key: hunter22", "Cookie: sid=hunter22", "Пароль: hunter22"])
+    "encryption_key: hunter22", "Cookie: sid=hunter22", "Пароль: hunter22",
+    "password:\n  hunter22", "password:   # общий\r\n\r\n  hunter22\r\n", "- db_password:\n    hunter22", '"password":\n  "hunter22"',
+    "password: |\n  hunter22", "password: >-\n\n  a\n    b\n  hunter22", "x:\n  token: !!str |2\n      hunter22", "my db password: |\n  hunter22",
+    "passwords:\n  - a\n  - hunter22", "passwords:\n- a\n- hunter22", "tokens:\n  # старый\n  - hunter22",
+    '"passwords": ["a", "hunter22"]', 'passwords = [\n  "a]",\n  "hunter22",\n]', "tokens: ['a\n hunter22", "tokens: [[1], hunter22]",
+    "PIN=hunter22", "DB_PSW=hunter22", "pin: 'a hunter22'", "PIN_HASH=hunter22", "PIN:\n  hunter22",
+    "sshpass -p hunter22 ssh x", "sshpass -phunter22 ssh x", "sshpass -v -P word -p 'a hunter22' ssh x",
+    "redis-cli -h h -a hunter22", "AUTH hunter22", "127.0.0.1:6379> AUTH user hunter22",
+    "https://hooks.slack.com/services/T0/B0/hunter22", "https://discord.com/api/webhooks/1/hunter22"])
 def test_secrets_are_hidden(line):
-    assert "hunter22" not in mcp.hide_secrets(line) and "[скрыто]" in mcp.hide_secrets(line)
+    shown = mcp.hide_secrets(line)
+    assert "hunter22" not in shown and "[скрыто]" in shown
+    assert mcp.hide_secrets(shown) == shown and shown.count("\n") == line.count("\n")   # номера строк не съезжают
 
+
+@pytest.mark.parametrize("text", [
+    "PINNED=1", "SPIN=2", "ping=5", "pinned: yes", "pin == 5", "token:\n  ttl: 30\n  name: x", "secrets:\n  - db\n  - web",
+    "secrets:\n  - source: db\n    target: x", "tokens: []", "mysql -u root -p shop", "ssh -p 2222 host", "sshpass -e ssh -p 22 host",
+    "auth required pam_unix.so", "AUTH failed for user bob from 1.1.1.1", "password:\nport: 80", "password:\n", "  password:\n  port: 80",
+    "Забыл пароль и получил ошибку:\n  смотри журнал", "def f(password):\n    return 1", "https://hooks.slack.com/docs"])
+def test_ordinary_text_is_not_hidden(text):
+    assert mcp.hide_secrets(text) == text
+
+
+def test_only_the_block_is_hidden():
+    text = "db:\n  password: |\n    hunter22\n\n    ещё\n  port: 80\nlist:\n  - password:\n      hunter22\n    user: bob\n"
+    assert mcp.hide_secrets(text) == ("db:\n  password: |\n    [скрыто]\n\n    [скрыто]\n  port: 80\nlist:\n  - password:\n      [скрыто]\n"
+                                      "    user: bob\n")
+
+
+def test_hidden_block_cannot_be_revealed_by_edit(host):
+    path = host.dir / "a.yml"
+    path.write_text("password: |\n  hunter22\nport: 80\n", encoding="utf-8")
+    text, bad = call(host("full"), "edit_file", path=str(path), old="password: |", new="note: |")
+    assert bad and "виден" in text
+    assert not call(host("full"), "edit_file", path=str(path), old="port: 80", new="port: 81")[1]
+    assert path.read_text(encoding="utf-8") == "password: |\n  hunter22\nport: 81\n"
+
+
+@pytest.mark.parametrize("name, closed", [
+    ("credentials.html", False), ("secrets.css", False), ("shadow.css", False), ("shadows.scss", False),
+    ("secrets.md", True), ("secrets.yml", True), ("secrets.json", True), ("credentials", True), ("credentials.json", True), (".env", True),
+    ("id_rsa", True), ("server.key", True), ("shadow", True), ("shadow-", True), ("gshadow", True), ("secrets.yml.bak", True),
+    ("credentials.html.bak", True), ("secrets/a.html", True)])
+def test_secret_file_names(name, closed):
+    assert mcp.is_secret("/srv/" + name) is closed
 
 @pytest.mark.parametrize("name", [".env.bak", ".env~", "config.env.bak-20260101-120000", "config.env.mcp-bak", "server.key.old",
                                   "a.pem.1", "a.key.bak.2", ".htpasswd"])
@@ -185,7 +227,8 @@ def test_command_output_and_time_are_limited(host):
 
 
 def test_hiding_secrets_is_fast_on_huge_lines():
-    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass "):
+    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass ", "password:\n", "password:\n  x\n", "password: |\n",
+              "passwords: [", "passwords: [\"", "passwords: ['a', ", "pin=", "_pin", "sshpass -v ", "redis-cli ", "AUTH ", "AUTH\n", ": ", " #:", "\n", "- "):
         t = time.monotonic()
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
         assert time.monotonic() - t < 15, s
