@@ -213,7 +213,7 @@ echo ALL-OK
 BROKEN_UPDATE = HARNESS.split("# старая версия одним файлом")[0] + r'''
 for f in step_config step_packages step_prefer_ipv4 init_registry step_autoupdate step_bots step_secrets step_ssh \
   visudo useradd usermod sleep show_journal; do eval "$f() { :; }"; done
-install() { mkdir -p "${!#}"; }
+install() { if [ -f "${@: -2:1}" ]; then cp "${@: -2:1}" "${!#}"; else mkdir -p "${!#}"; fi; }
 id() { echo systemd-journal; }; installed() { return 0; }
 eval "real_$(declare -f put_file)"; put_file() { if [[ $1 == /etc/* ]]; then cat > /dev/null; else real_put_file "$@"; fi; }
 code() { mkdir -p "$1/srvbot"; echo "VERSION = \"$2\"" > "$1/srvbot/__init__.py"; echo > "$1/srvbot/__main__.py"
@@ -230,7 +230,7 @@ restarts() { if [ -e crash ]; then echo x >> crash; wc -l < crash; else echo 0; 
 from_bot() { [ -e bybot ]; }
 state() { echo "$(ver) $(cat sbin/srvctl) $(cat app/.venv/libs)"; }
 upd() { set +e; ( set -e; trap on_exit EXIT; mode_update ) > out 2>&1; RC=$?; set -e; }
-was() { yes [ "$(state)" = "$1" ]; no [ -e app/.venv.new ]; no [ -e app/.venv.old ]; no [ -e backups/.part ]; }
+was() { yes [ "$(state)" = "$1" ]; no [ -e app/.venv.new ]; no [ -e app/.venv.old ]; no [ -e backups/.part ]; no [ -e backups/.pending ]; no [ -e units/srvbot-recover.service ]; }
 
 export LIBS=1; code app/src 1.0 sbin; mv sbin/srvctl sbin/s; mv sbin/s sbin/srvctl; mv sbin/vps-autoupdate.sh sbin/a; mv sbin/a sbin/vps-autoupdate.sh
 python3 -m venv app/.venv; app/.venv/bin/python; echo run1 > ready
@@ -247,6 +247,11 @@ echo run1 > ready
 step_ssh() { false; }; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"                              # любая ошибка посреди установки
 step_ssh() { die "нет"; }; upd; yes [ $RC != 0 ]; was "1.0 1.0 1"
 step_ssh() { kill -TERM "$BASHPID"; :; }; upd; yes [ $RC = 143 ]; was "1.0 1.0 1"          # прервали
+# kill -9: on_exit не сработал, прежнюю версию возвращает служба при загрузке или следующий запуск установщика
+step_ssh() { kill -9 "$BASHPID"; }; upd; yes [ "$(ver)" = 2.0 ]; yes [ -e backups/.pending ]; yes grep -q 'enable.*srvbot-recover' log
+yes grep -q 'recover.sh recover' units/srvbot-recover.service
+mode_recover > out 2>&1; was "1.0 1.0 1"; mode_recover | grep -q 'нет'
+upd; yes [ -e backups/.pending ]; step_ssh() { false; }; upd; yes grep -q 'оборвалось' out; was "1.0 1.0 1"
 step_ssh() { :; }
 upd; yes [ $RC = 0 ]; was "2.0 2.0 2"; no grep -q 'venv.new' app/.venv/pyvenv.cfg          # причина ушла — повтор разрешён
 upd; yes grep -q 'уже установлена' out

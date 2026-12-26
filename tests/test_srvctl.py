@@ -433,7 +433,7 @@ def test_selfupdate(box):
     out = box("s selfupdate 4.6")
     assert "запущено" in out and get(box.dir, "installed") == "установщик update\n", out
     args = get(box.dir, "args")
-    assert "--unit=srvbot-selfupdate" in args and "--wait" not in args   # своя служба: переживёт перезапуск бота
+    assert "--unit=srvbot-selfupdate" in args and "srvbot-recover" in args and "--wait" not in args   # своя служба: переживёт перезапуск бота
 
 
 @pytest.mark.parametrize("kw, ver, why", [({"broken": "inst.sh"}, "4.6", "inst.sh не совпала"), ({"broken": "bot.zip"}, "4.6", "bot.zip не совпала"),

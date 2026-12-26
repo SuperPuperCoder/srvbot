@@ -32,7 +32,8 @@ def screen(ctx):
         ctx.show(f"✅ Стоит последняя версия srvbot: {VERSION}.\nПакеты Ubuntu обновляются отдельно: 🔄 Обновления.",
                  [[("🔄 Обновления", "upd"), BACK]])
         return
-    ctx.show(f"⬆️ <b>srvbot {VERSION} → {esc(v)}</b>\nЧто нового: {release.link(v)}\n\n"
+    again = f"❗ Версию {esc(v)} уже ставили, она не заработала. Лучше дождись следующей.\n\n" if STATE.get("release_bad") == v else ""
+    ctx.show(f"⬆️ <b>srvbot {VERSION} → {esc(v)}</b>\nЧто нового: {release.link(v)}\n\n{again}"
              "⚠️ Новый код получит root на этом сервере. Файлы сверю с контрольными суммами релиза. "
              "Если версия не заработает, вернусь на прежнюю.\nБот пропадёт на несколько секунд, а итог напишет через минуту-две. "
              "Остальные службы продолжат работать.",
@@ -43,6 +44,7 @@ def screen(ctx):
 def install(ctx, version):
     ctx.show(f"⏳ Скачиваю и проверяю srvbot {esc(version)}…")
     STATE["selfupdate"] = [version, time.time()]   # после перезапуска по этой записи скажем, чем кончилось
+    STATE["release_told"] = version                # админ о ней уже знает: чем бы ни кончилось, второй раз не зовём
     save_state()
     rc, out = srvctl("selfupdate", version, timeout=300)
     if rc != 0:
@@ -92,4 +94,5 @@ def started_note():
     if v == VERSION:
         return "\n⏳ Проверяю новую версию, итог напишу через минуту"
     STATE.pop("selfupdate")   # сохранит startup
+    STATE["release_bad"] = v
     return f"\n⚠️ Версия {esc(v)} не заработала, вернулась {VERSION}. Подробности: <code>srvctl selfupdlog</code> на сервере"

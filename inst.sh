@@ -39,6 +39,7 @@ readonly POLICY=$CONF_DIR/policy               # ALLOW_ADMIN=1/0
 readonly BOTS_D=$CONF_DIR/bots.d               # реестр ботов
 readonly BACKUPS=/var/backups/srvbot           # прошлые версии srvbot
 readonly KEEP_BACKUPS=3
+readonly PENDING=$BACKUPS/.pending            # есть, пока идёт замена версии; внутри — бэкап, на который вернуться
 readonly SRVCTL=/usr/local/sbin/srvctl
 readonly MCP_USER=srvbot-mcp                  # от его имени ИИ смотрит сервер: без sudo и без секретов бота
 readonly SSH_CONF=/etc/ssh/sshd_config.d/00-srvkit-hardening.conf
@@ -588,6 +589,41 @@ EOF
 }
 
 # Проверяет, что в venv стоят нужные версии: reqs_ok "пакет==версия" …
+# Страховка от kill -9 и отключения питания: тут on_exit не сработает. Пока идёт замена версии, в системе есть служба,
+# которая при загрузке вернёт прежнюю. Закончили — убираем её
+guard_on() {
+  install -m 700 "${BASH_SOURCE[0]}" "$BACKUPS/.recover.sh"
+  cat > "$UNIT_DIR/srvbot-recover.service" <<EOF
+[Unit]
+Description=Возврат прежней версии srvbot после оборванного обновления
+ConditionPathExists=$PENDING
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $BACKUPS/.recover.sh recover
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable -q srvbot-recover.service
+  echo "$LAST_BACKUP" > "$PENDING"
+  sync -f "$PENDING"   # бэкап и отметка должны пережить отключение питания
+}
+guard_off() {
+  rm -f "$PENDING"
+  [ -e "$UNIT_DIR/srvbot-recover.service" ] || return 0
+  systemctl disable -q srvbot-recover.service 2>/dev/null || true
+  rm -f "$UNIT_DIR/srvbot-recover.service" "$BACKUPS/.recover.sh"
+  systemctl daemon-reload
+}
+mode_recover() {
+  [ -f "$PENDING" ] || { ok "оборванных обновлений нет"; return 0; }
+  warn "Прошлое обновление оборвалось — возвращаю прежнюю версию"
+  restore_from "$(cat "$PENDING")"
+}
+
 # Стоят ли нужные версии. С REQS_MIN=1 годятся и более новые: их ставит автообновление
 reqs_ok() {
   "$APP/.venv/bin/python" - "$@" <<'PY' 2>/dev/null
@@ -895,6 +931,7 @@ mode_install() {
 mode_update() {
   installed || die "srvbot ещё не установлен — запусти bash inst.sh"
   local force=${1:-} old_ver
+  if [ -f "$PENDING" ]; then ( mode_recover ) || warn "прежняя версия не вернулась, ставлю новую поверх"; fi
   old_ver=$(payload_version "$(code_dir)")
   step "Обновление srvbot ${old_ver:-?}"
   step_unpack
@@ -908,6 +945,7 @@ mode_update() {
   step_config
   prepare_venv
   backup_current
+  guard_on
   UPDATING=1; CHANGED+=(update)   # запущенный процесс мог остаться от другой версии — перезапускаем всегда
   step_srvbot
   step_autoupdate
@@ -916,6 +954,7 @@ mode_update() {
   step_ssh
   if step_start && wait_ready; then
     UPDATING=0
+    guard_off
     echo; ok "srvbot обновлён: ${old_ver:-?} → ${NEW_VER:-?}. Боты не перезапускались, если их службы не менялись."
     return 0
   fi
@@ -936,7 +975,7 @@ restore_from() {
   write_unit
   systemctl daemon-reload
   systemctl restart srvbot
-  if wait_active srvbot; then ok "откат выполнен: работает версия $(payload_version "$(code_dir)")"
+  if wait_active srvbot; then guard_off; ok "откат выполнен: работает версия $(payload_version "$(code_dir)")"
   else warn "srvbot не работает и после отката:"; show_journal srvbot; exit 1; fi
 }
 
@@ -1260,6 +1299,7 @@ mode_reconfigure() {
 mode_uninstall() {
   ask_yes "Удалить srvbot? Боты и их службы останутся." || exit 0
   systemctl disable --now srvbot.service vps-autoupdate.timer 2>/dev/null || true
+  guard_off
   rm -f "$UNIT_DIR/srvbot.service" "$UNIT_DIR"/vps-autoupdate.{service,timer}
   rm -rf "$UNIT_DIR/vps-autoupdate.timer.d"
   rm -f /etc/sudoers.d/srvbot "$SRVCTL" "$AUTOUPD"
@@ -1284,6 +1324,7 @@ main() {
   command -v python3 >/dev/null || die "нужен python3"
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "нужен Python 3.10 или новее (Ubuntu 22.04+)"
   exec 9>/run/srvbot-inst.lock
+  if [ "${1:-}" = recover ]; then flock -w 120 9 || true; fi   # оборванная установка могла ещё не освободить замок
   flock -n 9 || die "inst.sh уже выполняется в другом окне"
 
   case "${1:-auto}" in
@@ -1291,6 +1332,7 @@ main() {
     install)     installed && die "уже установлен: bash inst.sh update (или reconfigure)"; mode_install ;;
     update)      mode_update "${2:-}" ;;
     rollback)    mode_rollback ;;
+    recover)     mode_recover ;;   # зовёт служба srvbot-recover
     status)      mode_status ;;
     add)         mode_add ;;
     remove)      mode_remove "${2:-}" ;;

@@ -62,6 +62,7 @@ def test_alert_for_every_disk(mounts, monkeypatch):
     monkeypatch.setitem(monitor.STATE, "alerts", {})
     monkeypatch.setitem(monitor.SET, "n_res", True)
     monkeypatch.setattr(monitor.os, "getloadavg", lambda: (0, 0, 0), raising=False)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: NS(percent=30))   # память машины, где идут тесты, ни при чём
     mounts.update({"/": ("/dev/vda1", "ext4", 10), "/data": ("/dev/vdb", "ext4", 95)})
     monitor.check_resources()
     monitor.check_resources()

@@ -53,7 +53,7 @@ def tick():
         log.info("проверка новой версии: %s", type(e).__name__)
         return
     _next = time.time() + EVERY
-    if newer(v) and STATE.get("release_told") != v:
+    if newer(v) and v not in (STATE.get("release_told"), STATE.get("release_bad")):
         STATE["release_told"] = v
         save_state()
         notify(f"⬆️ <b>Вышла srvbot {esc(v)}</b>, сейчас стоит {VERSION}.\nЧто нового: {link(v)}\n\n"

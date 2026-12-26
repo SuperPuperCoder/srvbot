@@ -451,9 +451,11 @@ if not inside or inside[1] != ver:
     sys.exit(1)
 PY
     : > "$SELF_LOG"; chmod 600 "$SELF_LOG"
-    # отдельная служба: установщик перезапускает srvbot и не должен завершиться вместе с ним
+    # отдельная служба: установщик перезапускает srvbot и не должен завершиться вместе с ним.
+    # srvbot-recover есть, только если установщик убит посреди замены: она вернёт прежнюю версию
     systemd-run --quiet --collect --unit=srvbot-selfupdate -E HOME=/root -p StandardOutput="append:$SELF_LOG" \
-      -p StandardError="append:$SELF_LOG" -p RuntimeMaxSec=1200 /bin/bash "$SELF_DIR/inst.sh" update || { echo "установщик не запустился"; exit 1; }
+      -p StandardError="append:$SELF_LOG" -p RuntimeMaxSec=1200 \
+      -p ExecStopPost="-/bin/systemctl start --no-block srvbot-recover.service" /bin/bash "$SELF_DIR/inst.sh" update || { echo "установщик не запустился"; exit 1; }
     echo "запущено"
     ;;
   selfupdlog) tail -n 60 "$SELF_LOG" 2>/dev/null || echo "лога ещё нет" ;;

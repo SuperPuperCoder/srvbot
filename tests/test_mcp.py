@@ -162,6 +162,10 @@ def test_hidden_password_is_never_overwritten(host):
     "CREATE USER a IDENTIFIED BY 'hunter22'",
     "mysqldump -u root -phunter22 db", "curl -s -u bob:hunter22 https://x", "requirepass hunter22", "APP_KEY=hunter22",
     "encryption_key: hunter22", "Cookie: sid=hunter22", "Пароль: hunter22",
+    "htpasswd -b /etc/nginx/x bob hunter22", "htpasswd -bc -C 10 f bob hunter22", "htpasswd -nb bob hunter22", "echo hunter22 | passwd --stdin bob",
+    "echo 'bob:hunter22' | sudo chpasswd", "echo hunter22 | sudo -S id", "echo hunter22 | docker login -u bob --password-stdin",
+    "- name: DB_PASSWORD\n  # общий\n  value: hunter22", "- name: DB_PASSWORD  # общий\n\n  value: hunter22",
+    "- value: hunter22  # общий\n  name: DB_PASSWORD", "- name: DB_PASSWORD # a\n  # b\n  value: |\n    hunter22\n",
     "- name: DB_PASSWORD\n  value: hunter22\n", '- name: "API_TOKEN"\n  value: "hunter22"', "- name: DB_PASSWORD\n  value: |\n    hunter22\n",
     '{"name": "DB_PASSWORD", "value": "hunter22"}', '{"value": "hunter22", "name": "DB_PASSWORD"}', "- value: hunter22\n  name: DB_PASSWORD",
     "docker login -u bob -p hunter22 reg.io", "podman login -phunter22", "password hunter22", "  password hunter22;", "creds: hunter22",
@@ -182,6 +186,7 @@ def test_secrets_are_hidden(line):
 
 
 @pytest.mark.parametrize("text", [
+    "tokenizer: gpt2", "tokenizer_config = a.json", '"credsStore": "desktop"', "echo привет | tee f", "- name: PORT  # общий\n  value: 80",
     "max_tokens: 4096", "password_min_length: 8", '"maxTokens": 4096,', "token_count=5", "MAX_TOKENS=4096", "token_ttl: 3600",
     "- name: PORT\n  value: 80", '{"name": "PORT", "value": "80"}', "password required pam_unix.so", "password incorrect for bob",
     "PINNED=1", "SPIN=2", "ping=5", "pinned: yes", "pin == 5", "token:\n  ttl: 30\n  name: x", "secrets:\n  - db\n  - web",
@@ -233,9 +238,14 @@ def test_command_output_and_time_are_limited(host):
     assert time.monotonic() - t < 15
 
 
-def test_hiding_secrets_is_fast_on_huge_lines():
-    for s in ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass ", "password:\n", "password:\n  x\n", "password: |\n",
-              "passwords: [", "passwords: [\"", "passwords: ['a', ", "pin=", "_pin", "sshpass -v ", "redis-cli ", "AUTH ", "AUTH\n", ": ", " #:", "\n", "- "):
+HUGE = ("a", "a-", "a.", "token", "--", "--token ", "<", "://", "eyJ", "password', '", "a:b@", "curl ", "mysql ", "mysql -", "requirepass ", "password:\n", "password:\n  x\n", "password: |\n",
+              "passwords: [", "passwords: [\"", "passwords: ['a', ", "pin=", "_pin", "sshpass -v ", "redis-cli ", "AUTH ", "AUTH\n", ": ", " #:", "\n", "- ",
+        "echo ", "htpasswd -b ", "htpasswd -b a ", "name: password #", "name: password\n#\n", "value: a # ", "value: |\n#\n")
+
+
+@pytest.mark.parametrize("part", range(4))
+def test_hiding_secrets_is_fast_on_huge_lines(part):
+    for s in HUGE[part::4]:
         t = time.monotonic()
         mcp.hide_secrets(s * (mcp.MAX_FILE // len(s)))
         assert time.monotonic() - t < 15, s

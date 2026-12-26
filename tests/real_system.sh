@@ -185,6 +185,13 @@ systemd-run --quiet --collect --unit=srvbot-selfupdate /bin/bash /srv/next/inst.
 for _ in $(seq 60); do grep -q '"2.0"' /opt/srvbot/src/srvbot/__init__.py && break; sleep 1; done
 is "$(grep -c '"2.0"' /opt/srvbot/src/srvbot/__init__.py)" 1; sleep 2
 systemctl stop srvbot-selfupdate; is "$(now)" "1.0 7.2.2 active"
+echo "-- установщик убит, прежнюю версию возвращает служба, которая сработала бы при загрузке"
+systemd-run --quiet --collect --unit=srvbot-selfupdate /bin/bash /srv/next/inst.sh update
+for _ in $(seq 60); do grep -q '"2.0"' /opt/srvbot/src/srvbot/__init__.py && break; sleep 1; done; sleep 2
+systemctl kill -s KILL srvbot-selfupdate; sleep 1
+is "$(now)" "2.0 7.1.0 active"; is "$(systemctl is-enabled srvbot-recover)" enabled
+want 0 "" systemctl start srvbot-recover; is "$(now)" "1.0 7.2.2 active"
+want 1 "" test -e /etc/systemd/system/srvbot-recover.service
 next 2.0 7.1.0 "$good"
 want 0 "1.0 → 2.0" bash /srv/next/inst.sh update; is "$(now)" "2.0 7.1.0 active"
 systemctl stop srvbot

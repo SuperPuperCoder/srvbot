@@ -40,8 +40,8 @@ SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "
 COPY_SUFFIX = re.compile(r"(~|\.(bak|old|orig|save|copy|tmp|swp|mcp-bak|\d+)([-_.]?\d[\d-]*)?)$")
 SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", "secrets", "credentials")
 # Начало имени не ищем, а длину остатка ограничиваем: иначе строка в мегабайт без пробелов вешает процесс
-SECRET_KEY = (r"((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token|api_?key|private_?key|access_?key|authorization"
-              r"|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|(?<![^\W_])creds|пароль)[\w-]{0,64}")
+SECRET_KEY = (r"((?:password|passwd|passphrase|pwd|_pass|\bpass|secret|token(?!iz)|api_?key|private_?key|access_?key|authorization"
+              r"|(?:encryption|signing|master|account|storage|service|app|jwt)_?key|\bcookie|(?<![^\W_])creds(?!_?store)|пароль)[\w-]{0,64}")
 SHORT_KEY = r"(?<![^\W_])(?:pin|psw)(?:_(?:code|hash))?"
 # Готовую метку берём без соседних скобок и запятых: повторный проход не должен ничего менять
 VALUE = r"""(\[скрыто\](?=[\s,}\]]|\Z)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\S+)"""
@@ -64,6 +64,9 @@ def _hide_lines(m):   # переводы строк оставляем: номе
     return m[1] + "[скрыто]" + "\n" * m[2].count("\n")
 
 
+# между полями name и value бывает комментарий
+GAP = r"(?:[\s,;]|#[^\n]{0,200}(?=\n)){1,200}"
+HTPASSWD = r"(?:[ \t]+(?:-C[ \t]*\d{1,2}|-[A-Za-z0-9]{1,12})){1,6}"
 SECRET_TEXT = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[скрыт ключ]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"), "[скрыт токен]"),
@@ -76,9 +79,9 @@ SECRET_TEXT = (
      _hide_lines),
     # Kubernetes, Terraform, ECS: имя и значение — соседние поля, в любом порядке
     (re.compile(r"""(?i)(\bname["']?[ \t]*[:=][ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY
-                + r""")["']?[\s,;]{1,200}["']?value["']?[ \t]*[:=][ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z))""" + VALUE), r"\1[скрыто]"),
+                + r""")["']?""" + GAP + r"""["']?value["']?[ \t]*[:=][ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z))""" + VALUE), r"\1[скрыто]"),
     (re.compile(r"""(?i)(\bvalue["']?[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"']{1,2000})"""
-                r"""(?=[\s,;]{1,200}["']?name["']?[ \t]*[:=][ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + "))"), r"\1[скрыто]"),
+                r"""(?=""" + GAP + r"""["']?name["']?[ \t]*[:=][ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + "))"), r"\1[скрыто]"),
     # «|» и «>» в конце строки — не значение, а знак YAML: само значение ниже, его скрывает _hide_blocks
     (re.compile("(?i)" + SECRET_KEY + r"""["']?[ \t]*(?:[=:]|,(?=[ \t]*["'])(?![ \t]*["'][\w-]{1,64}["'][ \t]*:))[ \t]*)(?![|>][-+0-9]{0,2}[ \t\r]*(?:\n|\Z)|\[[ \t]*\](?:[\s,}]|\Z))"""
                 r"(?:(?:bearer|basic)[ \t]+)?" + VALUE), _hide_value),
@@ -91,6 +94,13 @@ SECRET_TEXT = (
     # пароль прямо в команде: mysql -pПАРОЛЬ, curl -u имя:ПАРОЛЬ; в настройках redis: requirepass ПАРОЛЬ
     # у mysql после «-p » идёт имя базы, а у sshpass — сам пароль
     (re.compile(r"(\bsshpass(?:[ \t]+(?:-v|-P[ \t]*\S{1,100})){0,3}[ \t]+-p[ \t]*)" + VALUE), r"\1[скрыто]"),
+    # htpasswd -b файл имя ПАРОЛЬ, а с ключом -n файла нет
+    (re.compile(r"(\bhtpasswd(?=[^\n]{0,100}[ \t]-\w{0,10}b)(?![^\n]{0,100}[ \t]-\w{0,10}n)" + HTPASSWD + r"(?:[ \t]+[^\s-]\S{0,300}){2}[ \t]+)" + VALUE),
+     r"\1[скрыто]"),
+    (re.compile(r"(\bhtpasswd(?=[^\n]{0,100}[ \t]-\w{0,10}b)(?=[^\n]{0,100}[ \t]-\w{0,10}n)" + HTPASSWD + r"[ \t]+[^\s-]\S{0,300}[ \t]+)" + VALUE),
+     r"\1[скрыто]"),
+    (re.compile(r"(\b(?:echo|printf)[ \t]+)[^\n|]{1,200}(?=\|[ \t]*(?:sudo[ \t]+)?(?:/\S{1,40}/)?"
+                r"(?:passwd\b[^\n|]{0,100}--stdin|chpasswd\b|sudo[ \t]+-S|\w+[ \t]+login\b[^\n|]{0,200}--password-stdin))"), r"\1[скрыто] "),
     (re.compile(r"(\b(?:docker|podman)[ \t]+login\b[^\n]{0,200}?\s-p[ \t]*)" + VALUE), r"\1[скрыто]"),
     # строка настроек «password слово». Только слово целиком в строке: обычные фразы и «password required …» в PAM не трогаем
     (re.compile(r"(?m)^([ \t]*(?:password|passwd|passphrase|secret|psk)[ \t]+)(?![=:|>])" + VALUE + r"(?=[ \t]*;?[ \t\r]*$)"), r"\1[скрыто]"),
@@ -151,7 +161,7 @@ def inside(path, root):
 BLOCK_HEAD = re.compile(r":[ \t]*(?:[!&][^\s:]{1,40}[ \t]+){0,2}([|>][-+0-9]{0,2})?[ \t]*(?:(?<=[ \t])#.*)?\r?$")
 BLOCK_KEY = re.compile("(?i)(?:" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*$""")
 YAML_KEY = re.compile(r"""([ \t]*(?:-[ \t]+)*)["']?([\w.-]+)["']?[ \t]*""")
-NAME_LINE = re.compile(r"""(?i)[ \t]*(?:-[ \t]+)?["']?name["']?[ \t]*:[ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*\r?""")
+NAME_LINE = re.compile(r"""(?i)[ \t]*(?:-[ \t]+)?["']?name["']?[ \t]*:[ \t]*["']?[\w.-]{0,64}?(?:""" + SECRET_KEY + ")|" + SHORT_KEY + r""")["']?[ \t]*(?:#.*)?\r?""")
 VALUE_KEY = re.compile(r"""[ \t]*(?:-[ \t]+)?["']?value["']?[ \t]*""")
 YAML_PAIR = re.compile(r"""(?:-[ \t]+)*["']?[\w.-]{1,100}["']?[ \t]*:(?:\s|$)""")
 
@@ -173,7 +183,12 @@ def _hide_blocks(text):
         if not head:
             continue
         # «- name: DB_PASSWORD», а под ним «value: |»
-        named = i > 1 and len(lines[i - 2]) <= 400 and NAME_LINE.fullmatch(lines[i - 2]) and VALUE_KEY.fullmatch(line[:head.start()])
+        named = False
+        if VALUE_KEY.fullmatch(line[:head.start()]):
+            up = i - 2
+            while up > max(0, i - 20) and lines[up].strip()[:1] in ("", "#"):
+                up -= 1
+            named = up >= 0 and len(lines[up]) <= 400 and NAME_LINE.fullmatch(lines[up])
         if not named and not BLOCK_KEY.search(line[:head.start()]):
             continue
         key = YAML_KEY.fullmatch(line[:head.start()])

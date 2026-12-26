@@ -80,13 +80,24 @@ def test_update_command(user, calls, github):
     assert not [c for c in calls if c[0] == "selfupdate"]
     calls.reply["selfupdate"] = (1, "контрольная сумма bot.zip не совпала")
     assert "не совпала" in user.say(PIN) and "selfupdate" not in github.state
-    assert ("selfupdate", "99.1") in calls
+    assert ("selfupdate", "99.1") in calls and github.state["release_told"] == "99.1"
     calls.reply["selfupdate"], calls.reply["selfupdlog"] = (0, "запущено"), (0, "✖ нет места")
     text = user.press("self:go:99.1")   # установщик закончился, а бот так и не перезапущен
     assert "не поставилось" in text and "нет места" in text and "selfupdate" not in github.state
     n = len(calls)
     user.press("self:go:1;id")
     assert not [c for c in calls[n:] if c[0] == "selfupdate"]
+
+
+def test_failed_version_is_not_offered_again(user, github):
+    github("99.1")
+    github.state["selfupdate"] = ["99.1", time.time() - 60]
+    assert "не заработала" in selfupdate.started_note()
+    release.tick()
+    assert not github.sent and "уже ставили" in user.say("/update")
+    github("99.2")
+    release.tick()
+    assert len(github.sent) == 1 and "уже ставили" not in user.say("/update")
 
 
 def test_result_after_restart(github, monkeypatch):
